@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here.
 
+## v1.8.23 - 2026-12-21
+
+- Fixed: option 1 (Upload) ended the whole script with `ERROR at line 2691: return 2 (rc=2)` as soon as old archives had to be deleted before the upload (for example a second Panzerbackup with "keep 1"). The deletion preview reports "archives to delete" with return code 2 on purpose; the menu called it without catching that code, so `set -e` and the error trap stopped the script before the `JA`/`YES` confirmation was shown. The code is now captured and the confirmation appears as intended. Nothing was deleted by the aborted runs.
+- The same guard now applies when archives are selected manually in the deletion preview.
+- The "Deleting old backups" warning box is aligned again.
+- Regression test for the deletion preview with pending deletions; tests also pass with newer ShellCheck releases (SC2329).
+
 ## v1.8.22 - 2026-10-28
 
 - Network recovery: image and directory uploads now share one bounded retry loop. Connection resets, timeouts, unreachable networks and DNS failures are recognized alongside broken pipes; authentication, disk-full and repository errors are not retried automatically.

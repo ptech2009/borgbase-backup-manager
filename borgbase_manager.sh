@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BorgBase Backup Manager v1.8.22
+# BorgBase Backup Manager v1.8.23
 #
 # Features / Fixes:
 # - SECURITY FIX: Uses BORG_PASSCOMMAND to prevent environment leak
@@ -49,7 +49,7 @@ fi
 
 # -------------------- UI constants --------------------
 APP_NAME="BorgBase Backup Manager"
-APP_VERSION="v1.8.22"
+APP_VERSION="v1.8.23"
 
 strip_ansi() { sed -r 's/\x1B\[[0-9;]*[mK]//g'; }
 
@@ -1448,9 +1448,9 @@ show_prune_preview() {
     is_panzerbackup_source "$src_dir" && is_panzer=1
     
     echo ""
-    echo "$(say '┌─ WARNUNG: Löschen von alten Backups ──────────────────┐' '┌─ WARNING: Deleting old backups ────────────────────────┐')"
-    echo "$(say '│ Diese Archive werden gelöscht: │' '│ These archives will be deleted: │')"
-    echo "$(say '└─────────────────────────────────────────────────────────┘' '└─────────────────────────────────────────────────────────┘')"
+    echo "$(say '┌─ WARNUNG: Löschen von alten Backups ───────────────────┐' '┌─ WARNING: Deleting old backups ────────────────────────┐')"
+    echo "$(say '│ Diese Archive werden gelöscht:                         │' '│ These archives will be deleted:                        │')"
+    echo "$(say '└────────────────────────────────────────────────────────┘' '└────────────────────────────────────────────────────────┘')"
     echo ""
     
     local archive_prefix
@@ -1489,8 +1489,9 @@ show_prune_preview() {
         read -r -p "$(say '(j/n): ' '(y/n): ')" manual_select
         
         if [[ "$manual_select" =~ ^[jJyY] ]]; then
-            interactive_archive_selection
-            return $?
+            local sel_rc=0
+            interactive_archive_selection || sel_rc=$?
+            return "$sel_rc"
         else
             echo "$(say 'Keine Archive werden gelöscht. Upload wird fortgesetzt.' 'No archives will be deleted. Upload will continue.')"
             return 0
@@ -2688,8 +2689,10 @@ while true; do
                         continue
                     fi
                     
-                    show_prune_preview "$SRC_DIR"
-                    prune_rc=$?
+                    # show_prune_preview returns 2 on purpose ("archives to delete").
+                    # Under set -e + ERR trap a bare call would end the script.
+                    prune_rc=0
+                    show_prune_preview "$SRC_DIR" || prune_rc=$?
                     
                     if (( prune_rc == 1 )); then
                         echo "$(say 'Upload abgebrochen.' 'Upload cancelled.')"

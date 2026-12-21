@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Isolated regression tests: never read the user's config or contact BorgBase.
 # Variables and mocks are consumed by the dynamically sourced functions.
-# shellcheck disable=SC2034,SC2317
+# shellcheck disable=SC2034,SC2317,SC2329
 set -euo pipefail
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 test_dir="$(mktemp -d)"
@@ -159,3 +159,23 @@ if command -v borg >/dev/null 2>&1; then
     borg check "$REPO"
     echo 'PASS: real Borg directory/image create, restore and repository check'
 fi
+# Regression v1.8.23: show_prune_preview returns 2 ("archives to delete") on
+# purpose. The menu must capture that rc instead of letting set -e + ERR trap
+# end the whole script (Mint 27: "ERROR at line 2691: return 2").
+if grep -nE '^[[:space:]]*show_prune_preview[[:space:]]+[^|]*$' "$repo_dir/borgbase_manager.sh"; then
+    fail 'bare show_prune_preview call aborts under set -e'
+fi
+prune_case_rc="$(
+    set -eE
+    trap 'echo "ERR trap: $BASH_COMMAND" >&2; exit 99' ERR
+    is_panzerbackup_source() { return 0; }
+    get_archive_prefix_for_source() { echo panzerbackup-test; }
+    borg_list_cmd() { echo list; }
+    borg_with_ssh() { printf '%s\n' panzerbackup-test-2026-12-11 panzerbackup-test-2026-12-20; }
+    KEEP_LAST_PANZERBACKUP=1
+    prune_rc=0
+    show_prune_preview "$test_dir/source" > /dev/null || prune_rc=$?
+    echo "$prune_rc"
+)" || fail 'prune preview with pending deletions ended the shell'
+assert_eq "$prune_case_rc" 2 'prune preview rc with pending deletions'
+echo 'PASS: prune preview with pending deletions does not abort the menu'
