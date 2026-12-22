@@ -179,3 +179,48 @@ prune_case_rc="$(
 )" || fail 'prune preview with pending deletions ended the shell'
 assert_eq "$prune_case_rc" 2 'prune preview rc with pending deletions'
 echo 'PASS: prune preview with pending deletions does not abort the menu'
+# Regression v1.8.24: other backups on the disk must neither hide the images nor
+# slow down the search, and an empty leftover mountpoint must not win.
+disk="$test_dir/media/user/Panzerbackup"
+other="$test_dir/media/user/Disk"
+empty="$test_dir/mnt/Panzerbackup"
+mkdir -p "$disk/timeshift/Panzerbackup" "$other" "$empty"
+printf '12345' > "$disk/panzer_pc-panzerbackup-1_2026-12-20.img.zst.gpg"
+printf '123' > "$disk/panzer_pc-panzerbackup-1_2026-12-20.img.zst.gpg.sha256"
+printf '12' > "$disk/panzer_pc-panzerbackup-1_2026-12-20.sfdisk"
+printf 'stale' > "$disk/timeshift/Panzerbackup/panzer_old.img.zst"
+touch -d '+1 hour' "$disk/timeshift/Panzerbackup/panzer_old.img.zst" "$empty"
+panzer_search_bases() { printf '%s\n' "$test_dir/media" "$test_dir/mnt"; }
+assert_eq "$(detect_newest_panzerbackup)" "$disk" 'image next to Timeshift'
+assert_eq "$(panzer_upload_size "$(panzer_newest_image "$disk")")" 10 'size of image and sidecars only'
+SRC_DIR=""
+(
+    # The upload dialog must not measure the whole disk.
+    du() { fail 'du called for a Panzerbackup source'; }
+    timeout() { fail 'du called for a Panzerbackup source'; }
+    show_upload_selection <<< j > "$test_dir/selection"
+) || fail 'upload selection with Timeshift on the disk'
+grep -q 'panzer_pc-panzerbackup-1_2026-12-20.img.zst.gpg' "$test_dir/selection" || fail 'selected file not shown'
+mv "$disk"/panzer_pc* "$other/"
+detect_newest_panzerbackup > /dev/null && fail 'directory without image detected'
+SRC_DIR=""
+detect_src_dir > /dev/null || fail 'image in a folder with another name'
+assert_eq "$SRC_DIR" "$other" 'content detection'
+SRC_DIR="$test_dir/source"
+detect_src_dir > /dev/null || fail 'configured SRC_DIR'
+assert_eq "$SRC_DIR" "$test_dir/source" 'configured SRC_DIR beats content detection'
+echo 'PASS: Panzerbackup detection next to Timeshift, empty mountpoints and other names'
+# Without an image the worker must stop before pruning old archives.
+rm -f "$test_dir/calls"
+worker_out="$(
+    LOG_FILE="$test_dir/worker.log"
+    borg() { echo "$*" >> "$test_dir/calls"; }
+    setup_borg_env() { :; }
+    start_lock_watchdog() { :; }
+    worker_register() { :; }
+    touch "$PRUNE_NEEDED_FLAG"
+    worker_upload "$empty"
+)" && fail 'worker without image reported success'
+[[ "$worker_out" == *'No Panzerbackup image'* ]] || fail 'missing image not reported'
+[[ ! -e "$test_dir/calls" ]] || fail 'borg was called although no image exists'
+echo 'PASS: missing image stops the upload before anything is deleted'

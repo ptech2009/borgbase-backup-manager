@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented here.
 
+## v1.8.24 - 2026-12-22
+
+- Fixed: option 1 (Upload) seemed to hang when other backups, such as Timeshift snapshots, were on the backup disk. The size display measured the whole disk with `du`. It now adds up only the files that are uploaded (image, checksum, partition table, log) and shows the file name. For data backups the measurement is limited to 15 seconds.
+- Fixed: an empty folder with "panzerbackup" in its name (for example a leftover `/mnt/Panzerbackup` mountpoint while the disk is not mounted) was used as source and led to "No Panzerbackup image found". Only folders that contain an image are detected now.
+- New: Panzerbackup images are also found on disks and in folders with any other name. A configured, existing `SRC_DIR` takes precedence over such matches.
+- The search skips Timeshift, snapshot, trash and `lost+found` folders.
+- The upload job checks for the image before old archives are pruned. Without an image nothing is deleted.
+- Regression tests for all of the above.
+
 ## v1.8.23 - 2026-12-21
 
 - Fixed: option 1 (Upload) ended the whole script with `ERROR at line 2691: return 2 (rc=2)` as soon as old archives had to be deleted before the upload (for example a second Panzerbackup with "keep 1"). The deletion preview reports "archives to delete" with return code 2 on purpose; the menu called it without catching that code, so `set -e` and the error trap stopped the script before the `JA`/`YES` confirmation was shown. The code is now captured and the confirmation appears as intended. Nothing was deleted by the aborted runs.

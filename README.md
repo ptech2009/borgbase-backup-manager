@@ -2,7 +2,7 @@
 
 A secure, production-ready backup management tool for uploading and downloading Panzerbackup artifacts to/from BorgBase repositories using BorgBackup.
 
-[![Version](https://img.shields.io/badge/version-1.8.23-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.8.24-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Bash](https://img.shields.io/badge/Bash-4.0%2B-green.svg)](https://www.gnu.org/software/bash/)
 [![BorgBackup](https://img.shields.io/badge/BorgBackup-1.2%2B-blue.svg)](https://www.borgbackup.org/)
@@ -29,7 +29,7 @@ A secure, production-ready backup management tool for uploading and downloading 
 
 ### Backup Features
 - **📺 Live Progress Viewer**: Real-time log following with readable output formatting
-- **🎯 Smart Auto-Detection**: Automatically finds Panzerbackup volumes across multiple mount points
+- **🎯 Smart Auto-Detection**: Automatically finds Panzerbackup images across multiple mount points, even next to other backups such as Timeshift
 - **🖥️ Interactive TUI**: User-friendly menu-driven interface with color-coded status display
 - **⚙️ CLI Support**: Direct command-line operations for automation
 - **📝 Comprehensive Logging**: Detailed operation logs with worker boundaries

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BorgBase Backup Manager v1.8.23
+# BorgBase Backup Manager v1.8.24
 #
 # Features / Fixes:
 # - SECURITY FIX: Uses BORG_PASSCOMMAND to prevent environment leak
@@ -49,7 +49,7 @@ fi
 
 # -------------------- UI constants --------------------
 APP_NAME="BorgBase Backup Manager"
-APP_VERSION="v1.8.23"
+APP_VERSION="v1.8.24"
 
 strip_ansi() { sed -r 's/\x1B\[[0-9;]*[mK]//g'; }
 
@@ -1009,6 +1009,18 @@ ensure_known_hosts() {
 # Panzerbackup-OAI, my_panzerbackup_2, ...).
 PANZER_NAME_RE='[Pp][Aa][Nn][Zz][Ee][Rr][Bb][Aa][Cc][Kk][Uu][Pp]'
 
+# find(1) expressions: backup files, and foreign trees that are never entered
+# (Timeshift snapshots hold millions of files, trash holds deleted images).
+PANZER_IMAGE_MATCH=(
+    \( -iname "panzer_*.img.zst.gpg" -o -iname "panzer_*.img.zst" -o -iname "panzer_*.pzb"
+       -o -iname "*panzerbackup*.img.zst.gpg" -o -iname "*panzerbackup*.img.zst"
+       -o -iname "*panzerbackup*.pzb" \)
+)
+PANZER_SKIP_DIRS=(
+    \( -iname "timeshift" -o -iname "timeshift-btrfs" -o -name ".snapshots" -o -name "lost+found"
+       -o -name ".Trash*" -o -iname "\$RECYCLE.BIN" -o -iname "System Volume Information" \)
+)
+
 # Emits all Panzerbackup backup files of a directory (NUL separated).
 # Two artifact shapes exist: the RAW image (*.img.zst, optionally GPG-wrapped)
 # and the single-file container of the Proxmox disaster recovery mode
@@ -1017,11 +1029,7 @@ PANZER_NAME_RE='[Pp][Aa][Nn][Zz][Ee][Rr][Bb][Aa][Cc][Kk][Uu][Pp]'
 panzer_image_files() {
     local dir="${1:-}"
     [[ -n "$dir" && -d "$dir" ]] || return 0
-    find "$dir" -maxdepth 1 -type f \
-        \( -iname "panzer_*.img.zst.gpg" -o -iname "panzer_*.img.zst" -o -iname "panzer_*.pzb" \
-           -o -iname "*panzerbackup*.img.zst.gpg" -o -iname "*panzerbackup*.img.zst" \
-           -o -iname "*panzerbackup*.pzb" \) \
-        ! -iname "*.part" -print0 2>/dev/null || true
+    find "$dir" -maxdepth 1 -type f "${PANZER_IMAGE_MATCH[@]}" -print0 2>/dev/null || true
 }
 
 # Prints the newest Panzerbackup backup file of a directory.
@@ -1039,6 +1047,19 @@ panzer_newest_image() {
     echo "$newest"
 }
 
+# Size of what is really uploaded: the image plus its small sidecar files.
+# Never walks the directory, so other backups on the disk cost no time.
+panzer_upload_size() {
+    local img="$1" base f size total=0
+    base="${img%.gpg}"; base="${base%.img.zst}"
+    for f in "$img" "$img.sha256" "$base.sfdisk" "$(dirname -- "$img")/panzerbackup.log"; do
+        [[ -f "$f" ]] || continue
+        size="$(stat -c %s "$f" 2>/dev/null || echo 0)"
+        total=$((total + size))
+    done
+    echo "$total"
+}
+
 # Directories that are scanned for Panzerbackup folders.
 panzer_search_bases() {
     local base
@@ -1052,53 +1073,40 @@ panzer_search_bases() {
     done < <(awk '{ gsub(/\\040/, " ", $2); print $2 }' /proc/mounts 2>/dev/null | grep -i 'panzerbackup' || true)
 }
 
+# Prints the directory holding the newest Panzerbackup image.
+#   name    (default) only directories with "panzerbackup" in their name
+#   content any directory that contains Panzerbackup images
+# Directories without an image never match: an empty leftover mountpoint such
+# as /mnt/Panzerbackup must not hide the real source.
 detect_newest_panzerbackup() {
-    local bases=()
+    local mode="${1:-name}"
+    local bases=() dirs=() unique_dirs=()
+    local base dir img mtime newest_time=0 newest_dir=""
+    local -a match=( -type d -iname "*panzerbackup*" -print0 )
+    [[ "$mode" == content ]] && match=( -type f "${PANZER_IMAGE_MATCH[@]}" -printf '%h\0' )
+
     mapfile -t bases < <(panzer_search_bases | awk 'NF && !seen[$0]++')
-    [[ ${#bases[@]} -eq 0 ]] && return 1
-    
-    local dirs=()
-    local base dir
     for base in "${bases[@]}"; do
         # The mountpoint itself may already be the Panzerbackup directory.
         [[ "$(basename -- "$base")" =~ $PANZER_NAME_RE ]] && dirs+=( "$base" )
         while IFS= read -r -d '' dir; do
             dirs+=( "$dir" )
-        done < <(find "$base" -mindepth 1 -maxdepth 3 -type d -iname "*panzerbackup*" -print0 2>/dev/null || true)
+        done < <(find "$base" -mindepth 1 -maxdepth 3 -type d "${PANZER_SKIP_DIRS[@]}" -prune -o "${match[@]}" 2>/dev/null || true)
     done
-    
     [[ ${#dirs[@]} -eq 0 ]] && return 1
-    
-    local unique_dirs=()
+
     mapfile -t unique_dirs < <(printf '%s\n' "${dirs[@]}" | awk 'NF && !seen[$0]++')
-    [[ ${#unique_dirs[@]} -eq 0 ]] && return 1
-    
-    local newest_time=0
-    local newest_dir=""
-    local fallback_time=0
-    local fallback_dir=""
-    local img mtime
-    
     for dir in "${unique_dirs[@]}"; do
-        if img="$(panzer_newest_image "$dir")"; then
-            mtime=$(stat -c %Y "$img" 2>/dev/null || echo 0)
-            if (( mtime > newest_time )); then
-                newest_time=$mtime
-                newest_dir="$dir"
-            fi
-        else
-            # Name matches but no image (yet) - keep as fallback.
-            mtime=$(stat -c %Y "$dir" 2>/dev/null || echo 0)
-            if (( mtime > fallback_time )); then
-                fallback_time=$mtime
-                fallback_dir="$dir"
-            fi
+        img="$(panzer_newest_image "$dir")" || continue
+        mtime=$(stat -c %Y "$img" 2>/dev/null || echo 0)
+        if (( mtime > newest_time )); then
+            newest_time=$mtime
+            newest_dir="$dir"
         fi
     done
-    
-    [[ -n "$newest_dir" ]] && { echo "$newest_dir"; return 0; }
-    [[ -n "$fallback_dir" ]] && { echo "$fallback_dir"; return 0; }
-    return 1
+
+    [[ -n "$newest_dir" ]] || return 1
+    echo "$newest_dir"
 }
 
 # -------------------- Extract hostname from Panzerbackup files --------------------
@@ -1146,16 +1154,27 @@ detect_src_dir() {
     
     if [[ -n "$SRC_DIR" ]]; then
         SRC_DIR="$(expand_path "$SRC_DIR")"
-        [[ -d "$SRC_DIR" ]] || { 
-            echo -e "${R}$(say "Konfiguriertes SRC_DIR existiert nicht: $SRC_DIR" "Configured SRC_DIR does not exist: $SRC_DIR")${NC}"
-            return 1
-        }
+        [[ -d "$SRC_DIR" ]] && return 0
+    fi
+
+    # Images on a disk or in a folder with any other name.
+    detected_dir="$(detect_newest_panzerbackup content 2>/dev/null || true)"
+    if [[ -n "$detected_dir" && -d "$detected_dir" ]]; then
+        echo -e "${G}$(say '✓ Panzerbackup-Image gefunden!' '✓ Panzerbackup image found!')${NC}"
+        echo "  → $detected_dir"
+        SRC_DIR="$detected_dir"
         return 0
+    fi
+
+    if [[ -n "$SRC_DIR" ]]; then
+        echo -e "${R}$(say "Konfiguriertes SRC_DIR existiert nicht: $SRC_DIR" "Configured SRC_DIR does not exist: $SRC_DIR")${NC}"
+        echo "$(say 'Ist die Backup-Platte angeschlossen und eingehängt?' 'Is the backup disk connected and mounted?')"
+        return 1
     fi
     
     local d
     while IFS= read -r -d '' d; do
-        [[ -d "$d" ]] || continue
+        panzer_newest_image "$d" >/dev/null || continue
         SRC_DIR="$d"
         return 0
     done < <(find "$HOME" -mindepth 1 -maxdepth 2 -type d -iname "*panzerbackup*" -print0 2>/dev/null || true)
@@ -1565,8 +1584,23 @@ show_upload_selection() {
         return 1
     fi
     
-    local size; size="$(du -sb "$SRC_DIR" 2>/dev/null | awk '{print $1}' || echo 0)"
-    echo "$(say "Größe: $(human_bytes "$size")" "Size: $(human_bytes "$size")")"
+    local size img
+    if (( is_panzer )); then
+        img="$(upload_marker_image || panzer_newest_image "$SRC_DIR" || true)"
+        if [[ -z "$img" ]]; then
+            echo -e "${R}$(say '✗ Kein Panzerbackup-Image (*.img.zst[.gpg] / *.pzb) in diesem Verzeichnis. Ist die Backup-Platte eingehängt?' '✗ No Panzerbackup image (*.img.zst[.gpg] / *.pzb) in this directory. Is the backup disk mounted?')${NC}"
+            return 1
+        fi
+        echo "$(say 'Datei:' 'File:') $(basename -- "$img")"
+        size="$(panzer_upload_size "$img")"
+    else
+        size="$(timeout 15 du -sb "$SRC_DIR" 2>/dev/null | awk '{print $1}' || true)"
+    fi
+    if [[ -n "$size" ]]; then
+        echo "$(say "Größe: $(human_bytes "$size")" "Size: $(human_bytes "$size")")"
+    else
+        echo "$(say 'Größe: unbekannt (sehr viele Dateien)' 'Size: unknown (very many files)')"
+    fi
     echo ""
     
     read -r -p "$(say 'Dieses Verzeichnis für Upload verwenden? (j/n): ' 'Use this directory for upload? (y/n): ')" confirm
@@ -1660,6 +1694,21 @@ worker_upload() {
         is_panzer="yes"
     fi
 
+    # Look for the image before pruning: without one nothing may be deleted.
+    local latest_img=""
+    if [[ "$is_panzer" == "yes" ]]; then
+        if [[ -n "$UPLOAD_IMAGE" && -f "$UPLOAD_IMAGE" ]]; then
+            latest_img="$UPLOAD_IMAGE"
+        else
+            latest_img="$(panzer_newest_image "$src_dir" || true)"
+        fi
+        if [[ -z "$latest_img" ]]; then
+            set_job_status "$(say 'UPLOAD: FEHLER – Kein Panzerbackup-Image (*.img.zst[.gpg] / *.pzb) gefunden' 'UPLOAD: ERROR – No Panzerbackup image (*.img.zst[.gpg] / *.pzb) found')"
+            echo -e "${R}$(say '✗ FEHLER: Kein Panzerbackup-Image (*.img.zst[.gpg] / *.pzb) gefunden' '✗ ERROR: No Panzerbackup image (*.img.zst[.gpg] / *.pzb) found')${NC}" | tee -a "$LOG_FILE"
+            return 1
+        fi
+    fi
+
     local archive_prefix keep_setting prune_pattern archive_name
     archive_prefix="$(get_archive_prefix_for_source "$src_dir")"
 
@@ -1704,17 +1753,7 @@ worker_upload() {
     local rc=0 upload_error_hint=""
 
     if [[ "$is_panzer" == "yes" ]]; then
-        local latest_img base img sha sfd
-        if [[ -n "$UPLOAD_IMAGE" && -f "$UPLOAD_IMAGE" ]]; then
-            latest_img="$UPLOAD_IMAGE"
-        else
-            latest_img="$(panzer_newest_image "$src_dir" || true)"
-        fi
-        if [[ -z "$latest_img" ]]; then
-            set_job_status "$(say 'UPLOAD: FEHLER – Kein Panzerbackup-Image (*.img.zst[.gpg] / *.pzb) gefunden' 'UPLOAD: ERROR – No Panzerbackup image (*.img.zst[.gpg] / *.pzb) found')"
-            echo -e "${R}$(say '✗ FEHLER: Kein Panzerbackup-Image (*.img.zst[.gpg] / *.pzb) gefunden' '✗ ERROR: No Panzerbackup image (*.img.zst[.gpg] / *.pzb) found')${NC}" | tee -a "$LOG_FILE"
-            return 1
-        fi
+        local base img sha sfd
         img="$latest_img"
         if [[ "$(upload_marker_image)" == "$img" ]]; then
             echo "$(say 'Setze unterbrochenen Upload fort: Borg liest die Datei lokal komplett ein und überträgt nur, was noch fehlt.' \
