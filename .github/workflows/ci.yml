@@ -41,7 +41,7 @@ jobs:
 
       - name: Bash syntax check
         run: |
-          find . -type f -name "*.sh" -print0 | xargs -0 -r bash -n
+          find . -type f -name "*.sh" -print0 | xargs -0 -r -n 1 bash -n
 
       - name: ShellCheck
         run: |

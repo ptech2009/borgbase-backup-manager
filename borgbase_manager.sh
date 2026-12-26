@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BorgBase Backup Manager v1.8.24
+# BorgBase Backup Manager v1.8.25
 #
 # Features / Fixes:
 # - SECURITY FIX: Uses BORG_PASSCOMMAND to prevent environment leak
@@ -34,6 +34,7 @@
 # Requirements:
 # bash >= 4, borg >= 1.2, ssh, findmnt(optional), ssh-keygen(optional), ssh-keyscan(optional)
 set -euo pipefail
+umask 077
 set -E
 trap 'rc=$?; echo "ERROR at line $LINENO: $BASH_COMMAND (rc=$rc)" >&2; exit $rc' ERR
 [[ "${DEBUG:-0}" == "1" ]] && set -x
@@ -49,7 +50,7 @@ fi
 
 # -------------------- UI constants --------------------
 APP_NAME="BorgBase Backup Manager"
-APP_VERSION="v1.8.24"
+APP_VERSION="v1.8.25"
 
 strip_ansi() { sed -r 's/\x1B\[[0-9;]*[mK]//g'; }
 
@@ -122,7 +123,8 @@ SSH_KEY_PASSPHRASE_FILE="${SSH_KEY_PASSPHRASE_FILE:-$DEFAULT_SSHKEY_PASSPHRASE_F
 PRUNE="${PRUNE:-yes}"
 KEEP_LAST="${KEEP_LAST:-14}"
 KEEP_LAST_PANZERBACKUP="${KEEP_LAST_PANZERBACKUP:-1}"
-PANZERBACKUP_ARCHIVE_NAME="${PANZERBACKUP_ARCHIVE_NAME:-panzerbackup-{hostname}-{date}}"
+DEFAULT_TEMPLATE='panzerbackup-{hostname}-{date}'
+PANZERBACKUP_ARCHIVE_NAME="${PANZERBACKUP_ARCHIVE_NAME:-$DEFAULT_TEMPLATE}"
 SSH_CONNECT_TIMEOUT="${SSH_CONNECT_TIMEOUT:-10}"
 SSH_SERVER_ALIVE_INTERVAL="${SSH_SERVER_ALIVE_INTERVAL:-20}"
 SSH_SERVER_ALIVE_COUNT_MAX="${SSH_SERVER_ALIVE_COUNT_MAX:-30}"
@@ -141,6 +143,7 @@ INHIBIT_MODE="${INHIBIT_MODE:-block}"
 INHIBIT_WHY="${INHIBIT_WHY:-BorgBase Backup Manager}"
 
 BORG_CHECKPOINT_INTERVAL="${BORG_CHECKPOINT_INTERVAL:-300}"   # seconds (helps survive interruptions)
+PRUNE_AFTER_CREATE="${PRUNE_AFTER_CREATE:-yes}"
 PRUNE_BEFORE_CREATE="${PRUNE_BEFORE_CREATE:-yes}"             # unattended cleanup before create
 AUTO_RETRY_ON_SSH_DISCONNECT="${AUTO_RETRY_ON_SSH_DISCONNECT:-yes}"  # auto-retry on Broken Pipe
 UPLOAD_MAX_RETRIES="${UPLOAD_MAX_RETRIES:-5}"                 # max retry attempts on SSH disconnect
@@ -160,16 +163,40 @@ IONICE_CLASS="${IONICE_CLASS:-3}"             # IO-Klasse: 1=realtime 2=best-eff
 IONICE_LEVEL="${IONICE_LEVEL:-7}"             # Priorität 0..7 innerhalb best-effort (bei idle ignoriert)
 
 # -------------------- Load config --------------------
+# Parse the manager file as data. Never execute files in the caller's directory.
 load_env() {
-    # Fix: Use if-statements to avoid set -e crash if file is missing
-    # shellcheck disable=SC1090
-    if [[ -r "$ENV_FILE" ]]; then
-        source "$ENV_FILE"
-    fi
-    if [[ -r "./.env" ]]; then
-        # shellcheck disable=SC1091
-        source "./.env"
-    fi
+    local line key value
+    [[ -e "$ENV_FILE" ]] || return 0
+    [[ -r "$ENV_FILE" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        if [[ ! "$line" =~ ^[[:space:]]*([A-Z_][A-Z_0-9]*)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+            echo "Invalid configuration line in $ENV_FILE" >&2
+            return 1
+        fi
+        key="${BASH_REMATCH[1]}"; value="${BASH_REMATCH[2]}"
+        if [[ "$value" =~ ^\"(.*)\"[[:space:]]*(#.*)?$ || "$value" =~ ^\'(.*)\'[[:space:]]*(#.*)?$ ]]; then
+            value="${BASH_REMATCH[1]}"
+        else
+            value="${value%%[[:space:]]*}"
+        fi
+        case "$key" in
+            REPO|SRC_DIR|SSH_KEY|PREFERRED_KEY_HINT|SSH_KNOWN_HOSTS|LOG_FILE|PASSPHRASE_FILE|SSH_KEY_PASSPHRASE_FILE|\
+            PRUNE|PRUNE_BEFORE_CREATE|PRUNE_AFTER_CREATE|KEEP_LAST|KEEP_LAST_PANZERBACKUP|PANZERBACKUP_ARCHIVE_NAME|\
+            SSH_CONNECT_TIMEOUT|SSH_SERVER_ALIVE_INTERVAL|SSH_SERVER_ALIVE_COUNT_MAX|SSH_TCP_KEEPALIVE|SSH_IPQOS|\
+            BORG_LOCK_WAIT|BORG_TEST_LOCK_WAIT|AUTO_ACCEPT_HOSTKEY|AUTO_TEST_SSH|AUTO_TEST_REPO|UI_LANG|DOWNLOAD_DEST_DIR|\
+            INHIBIT_SLEEP|INHIBIT_WHAT|INHIBIT_FALLBACK_WHAT|INHIBIT_MODE|INHIBIT_WHY|BORG_CHECKPOINT_INTERVAL|\
+            AUTO_RETRY_ON_SSH_DISCONNECT|UPLOAD_MAX_RETRIES|UPLOAD_RETRY_DELAY|LOCK_WATCHDOG|STOP_GRACE_SECONDS|\
+            LIMIT_RESOURCES|NICE_LEVEL|IONICE_CLASS|IONICE_LEVEL)
+                case "$key" in
+                    SRC_DIR|SSH_KEY|SSH_KNOWN_HOSTS|LOG_FILE|*PASSPHRASE_FILE|DOWNLOAD_DEST_DIR)
+                        value="${value/#\$HOME\//$HOME/}"
+                        value="$(expand_path "$value")" ;;
+                esac
+                printf -v "$key" '%s' "$value" ;;
+            *) echo "Ignoring unknown configuration key $key" >&2 ;;
+        esac
+    done < "$ENV_FILE"
 }
 
 # -------------------- Resource limiting (desktop responsiveness) --------------------
@@ -749,11 +776,11 @@ normalize_panzer_template() {
 build_panzer_archive_name() {
     local src_dir="$1"
     local host ts template name
-    host="$(extract_hostname_from_panzerbackup "$src_dir" 2>/dev/null || hostname -s 2>/dev/null || hostname 2>/dev/null || echo "unknown")"
+    host="$(extract_hostname_from_panzerbackup "$src_dir" "${2:-}" 2>/dev/null || hostname -s 2>/dev/null || hostname 2>/dev/null || echo "unknown")"
     host="$(sanitize_for_archive_component "$host")"
-    ts="$(date +%Y-%m-%d-%H%M%S)"
+    ts="${3:-$(date +%Y-%m-%d-%H%M%S)}"
 
-    template="$(normalize_panzer_template "${PANZERBACKUP_ARCHIVE_NAME:-panzerbackup-{hostname}-{date}}")"
+    template="$(normalize_panzer_template "${PANZERBACKUP_ARCHIVE_NAME:-$DEFAULT_TEMPLATE}")"
     name="$template"
 
     if [[ "$name" =~ \{hostname[-_]?\} ]]; then
@@ -779,7 +806,7 @@ build_data_archive_name() {
     local host ts
     host="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo "unknown")"
     host="$(sanitize_for_archive_component "$host")"
-    ts="$(date +%Y-%m-%d-%H%M%S)"
+    ts="${1:-$(date +%Y-%m-%d-%H%M%S)}"
     echo "$(sanitize_archive_name "${host}-${ts}")"
 }
 
@@ -1114,8 +1141,8 @@ extract_hostname_from_panzerbackup() {
     local dir="$1"
     [[ ! -d "$dir" ]] && return 1
     
-    local newest_file=""
-    newest_file="$(panzer_newest_image "$dir")" || return 1
+    local newest_file="${2:-}"
+    [[ -n "$newest_file" ]] || newest_file="$(panzer_newest_image "$dir")" || return 1
     [[ -z "$newest_file" ]] && return 1
     
     local basename
@@ -1124,6 +1151,8 @@ extract_hostname_from_panzerbackup() {
     if [[ "$basename" =~ ^[Pp][Aa][Nn][Zz][Ee][Rr]_(.+)-${PANZER_NAME_RE} ]]; then
         echo "${BASH_REMATCH[1]}"; return 0
     elif [[ "$basename" =~ ^[Pp][Aa][Nn][Zz][Ee][Rr]_(.+)_${PANZER_NAME_RE} ]]; then
+        echo "${BASH_REMATCH[1]}"; return 0
+    elif [[ "$basename" =~ ^[Pp][Aa][Nn][Zz][Ee][Rr]_(.+)_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}\. ]]; then
         echo "${BASH_REMATCH[1]}"; return 0
     elif [[ "$basename" =~ ^[Pp][Aa][Nn][Zz][Ee][Rr]_([^_]+) ]]; then
         echo "${BASH_REMATCH[1]}"; return 0
@@ -1312,25 +1341,27 @@ test_connection() {
 }
 
 # -------------------- Smart Prune Logic --------------------
-get_archive_prefix_for_source() {
-    local src_dir="$1"
-    local is_panzer=0
-    
-    is_panzerbackup_source "$src_dir" && is_panzer=1
-    
-    if (( is_panzer )); then
-        local hostname_extracted
-        hostname_extracted="$(extract_hostname_from_panzerbackup "$src_dir" 2>/dev/null || true)"
-        [[ -z "$hostname_extracted" ]] && hostname_extracted="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo "unknown")"
-        hostname_extracted="$(sanitize_for_archive_component "$hostname_extracted")"
-        echo "panzerbackup-${hostname_extracted}"
-        return 0
+# Generate the filter through the same template as create. A trailing * would
+# merge web, web-dev and unrelated archives. Only the timestamp may vary.
+archive_pattern() {
+    local src="$1" img="${2:-}" name token='BORGDATEPLACEHOLDER'
+    local d='[0-9]' stamp
+    stamp="$d$d$d$d-$d$d-$d$d-$d$d$d$d$d$d"
+    if is_panzerbackup_source "$src"; then
+        name="$(build_panzer_archive_name "$src" "$img" "$token")" || return 1
     else
-        local hostname_clean
-        hostname_clean="$(hostname 2>/dev/null || echo "unknown")"
-        echo "$hostname_clean"
-        return 0
+        name="$(build_data_archive_name "$token")" || return 1
     fi
+    [[ "$name" == *"$token"* && "$name" != *"$token"*"$token"* ]] || return 1
+    printf '%s\n' "${name/$token/$stamp}"
+}
+
+run_retention() {
+    local pattern="$1" keep="$2"
+    "${BORG_NICE[@]}" borg prune --lock-wait "$BORG_LOCK_WAIT" --list \
+        --glob-archives "$pattern" --keep-last "$keep" "$REPO" 2>&1 | tee -a "$LOG_FILE" || return 1
+    stop_requested && return 130
+    "${BORG_NICE[@]}" borg compact --lock-wait "$BORG_LOCK_WAIT" "$REPO" 2>&1 | tee -a "$LOG_FILE"
 }
 
 # -------------------- Interactive manual archive selection with IMMEDIATE deletion --------------------
@@ -1461,93 +1492,29 @@ interactive_archive_selection() {
 }
 
 show_prune_preview() {
-    local src_dir="$1"
-    local is_panzer=0
-    
-    is_panzerbackup_source "$src_dir" && is_panzer=1
-    
-    echo ""
-    echo "$(say '┌─ WARNUNG: Löschen von alten Backups ───────────────────┐' '┌─ WARNING: Deleting old backups ────────────────────────┐')"
-    echo "$(say '│ Diese Archive werden gelöscht:                         │' '│ These archives will be deleted:                        │')"
-    echo "$(say '└────────────────────────────────────────────────────────┘' '└────────────────────────────────────────────────────────┘')"
-    echo ""
-    
-    local archive_prefix
-    archive_prefix="$(get_archive_prefix_for_source "$src_dir")" || return 1
-    
-    local list_cmd
-    list_cmd="$(borg_list_cmd)"
-    local all_archives=()
-    mapfile -t all_archives < <(borg_with_ssh "$list_cmd" --short "$REPO" 2>/dev/null | sort -r)
-    
-    local matching_archives=()
-    for archive in "${all_archives[@]}"; do
-        if [[ "$archive" == "$archive_prefix"* ]]; then
-            matching_archives+=( "$archive" )
-        fi
-    done
-    
-    local total=${#matching_archives[@]}
-    local keep
-    
-    if (( is_panzer )); then
-        keep=${KEEP_LAST_PANZERBACKUP:-1}
-        echo -e "${B}$(say 'Backup-Typ: PANZERBACKUP' 'Backup type: PANZERBACKUP')${NC}"
-        echo "$(say 'Präfix-Filter: '"$archive_prefix"'*' 'Prefix filter: '"$archive_prefix"'*')"
-    else
-        keep=${KEEP_LAST:-14}
-        echo -e "${B}$(say 'Backup-Typ: DATENBACKUP' 'Backup type: DATA BACKUP')${NC}"
-        echo "$(say 'Präfix-Filter: '"$archive_prefix"'-*' 'Prefix filter: '"$archive_prefix"'-*')"
-    fi
-    echo ""
-    
+    local src="$1" img="${2:-}" pattern listing keep="$KEEP_LAST" pre=0 post=0 total i
+    local -a archives=()
+    is_panzerbackup_source "$src" && keep="$KEEP_LAST_PANZERBACKUP"
+    [[ "$keep" =~ ^[1-9][0-9]{0,8}$ ]] || { echo "Invalid retention: $keep" >&2; return 1; }
+    pattern="$(archive_pattern "$src" "$img")" || return 1
+    listing="$(borg_with_ssh "$(borg_list_cmd)" --short --sort-by timestamp --glob-archives "$pattern" "$REPO")" || return 1
+    if [[ -n "$listing" ]]; then mapfile -t archives <<< "$listing"; fi
+    total=${#archives[@]}
     if (( total == 0 )); then
-        echo -e "${Y}$(say '⚠ Keine passenden Archive gefunden' '⚠ No matching archives found')${NC}"
-        echo ""
-        echo "$(say 'Möchten Sie manuell Archive zum Löschen auswählen?' 'Do you want to manually select archives for deletion?')"
-        read -r -p "$(say '(j/n): ' '(y/n): ')" manual_select
-        
-        if [[ "$manual_select" =~ ^[jJyY] ]]; then
-            local sel_rc=0
-            interactive_archive_selection || sel_rc=$?
-            return "$sel_rc"
-        else
-            echo "$(say 'Keine Archive werden gelöscht. Upload wird fortgesetzt.' 'No archives will be deleted. Upload will continue.')"
-            return 0
-        fi
-    fi
-    
-    if (( total <= keep )); then
-        echo -e "${G}$(say '✓ Keine Archive zum Löschen (nur '"$total"' vorhanden, behalte '"$keep"')' '✓ No archives to delete (only '"$total"' exist, keeping '"$keep"')')${NC}"
-        echo ""
-        echo "$(say 'Vorhandene Archive:' 'Existing archives:')"
-        for archive in "${matching_archives[@]}"; do
-            echo -e "  ${G}✓ $archive${NC}"
-        done
-        echo ""
+        echo "$(say 'Keine passenden Archive.' 'No matching archives.')"
+        local manual_select
+        read -r -p "$(say 'Archive manuell auswählen? (j/n): ' 'Select archives manually? (y/n): ')" manual_select || return 1
+        if [[ "$manual_select" =~ ^[jJyY] ]]; then interactive_archive_selection || return 1; fi
         return 0
     fi
-    
-    local delete_count=$((total - keep))
-    echo "$(say 'Gesamt: '"$total"' Archive | Behalten: '"$keep"' | Löschen: '"$delete_count" 'Total: '"$total"' archives | Keep: '"$keep"' | Delete: '"$delete_count")"
-    echo ""
-    
-    echo "$(say 'BEHALTEN (neueste):' 'KEEPING (newest):')"
-    for (( i=0; i<keep && i<total; i++ )); do
-        echo -e "  ${G}✓ ${matching_archives[$i]}${NC}"
-    done
-    
-    echo ""
-    echo "$(say 'LÖSCHEN (älteste):' 'DELETING (oldest):')"
-    for (( i=keep; i<total; i++ )); do
-        echo -e "  ${R}✗ ${matching_archives[$i]}${NC}"
-    done
-    
-    echo ""
-    echo -e "${Y}$(say 'ACHTUNG: Diese Aktion kann nicht rückgängig gemacht werden!' 'CAUTION: This action cannot be undone!')${NC}"
-    echo ""
-    
-    return 2
+    if [[ "$PRUNE_BEFORE_CREATE" == yes ]] && (( total > keep )); then pre=$((total-keep)); fi
+    if [[ "$PRUNE_AFTER_CREATE" == yes ]] && (( total-pre >= keep )); then post=$((total-pre+1-keep)); fi
+    printf '%s %d\n' "$(say 'Löschen vor dem Upload:' 'Delete before upload:')" "$pre"
+    for ((i=0; i<pre; i++)); do printf '  - %s\n' "${archives[i]}"; done
+    printf '%s %d\n' "$(say 'Löschen nach erfolgreichem Upload:' 'Delete after successful upload:')" "$post"
+    for ((i=pre; i<pre+post; i++)); do printf '  - %s\n' "${archives[i]}"; done
+    if (( pre+post > 0 )); then return 2; fi
+    return 0
 }
 
 # -------------------- Upload/Download logic --------------------
@@ -1576,9 +1543,11 @@ show_upload_selection() {
     fi
     
     echo ""
-    echo -e "${Y}$(say "HINWEIS: Um Speicherplatz zu sparen, werden alte Backups ZUERST gelöscht." "NOTE: To save space, old backups are deleted FIRST.")${NC}"
-    echo ""
-    
+    if [[ "$PRUNE" == yes && "$PRUNE_BEFORE_CREATE" == yes ]]; then
+        echo -e "${Y}$(say 'Alte Archive können schon vor dem Upload gelöscht werden.' 'Old archives may be deleted before the upload.')${NC}"
+        echo ""
+    fi
+
     if [[ ! -d "$SRC_DIR" ]]; then
         echo -e "${R}$(say 'FEHLER: Quellverzeichnis existiert nicht!' 'ERROR: Source directory does not exist!')${NC}"
         return 1
@@ -1620,7 +1589,7 @@ do_upload_background() {
 
     ensure_logfile_writable
 
-    if ! detect_src_dir >/dev/null 2>&1; then
+    if [[ ! -d "$SRC_DIR" ]]; then
         echo -e "${R}$(say '✗ Kein gültiges Backup-Verzeichnis gefunden.' '✗ No valid backup directory found.')${NC}"
         return 1
     fi
@@ -1653,7 +1622,8 @@ start_detached_worker() {
 # -------------------- Worker: Upload (foreground implementation) --------------------
 worker_upload() {
     local src_dir="${1:-$SRC_DIR}"
-    if [[ -n "$UPLOAD_IMAGE" && -f "$UPLOAD_IMAGE" ]]; then
+    if [[ -n "$UPLOAD_IMAGE" ]]; then
+        [[ -f "$UPLOAD_IMAGE" ]] || { set_job_status "✗ UPLOAD: ERROR – image missing"; return 1; }
         src_dir="$(dirname -- "$UPLOAD_IMAGE")"
     fi
 
@@ -1678,7 +1648,7 @@ worker_upload() {
     fi
     start_lock_watchdog
 
-    if [[ -z "$src_dir" || ! -d "$src_dir" ]]; then
+    if [[ -z "$src_dir" ]]; then
         if detect_src_dir >/dev/null 2>&1; then
             src_dir="$SRC_DIR"
         fi
@@ -1690,37 +1660,41 @@ worker_upload() {
     fi
 
     local is_panzer="no"
-    if is_panzerbackup_source "$src_dir"; then
+    if [[ -n "$UPLOAD_IMAGE" ]] || is_panzerbackup_source "$src_dir"; then
         is_panzer="yes"
     fi
 
     # Look for the image before pruning: without one nothing may be deleted.
     local latest_img=""
     if [[ "$is_panzer" == "yes" ]]; then
-        if [[ -n "$UPLOAD_IMAGE" && -f "$UPLOAD_IMAGE" ]]; then
+        if [[ -n "$UPLOAD_IMAGE" ]]; then
             latest_img="$UPLOAD_IMAGE"
         else
             latest_img="$(panzer_newest_image "$src_dir" || true)"
         fi
-        if [[ -z "$latest_img" ]]; then
+        if [[ -z "$latest_img" || ! -f "$latest_img" ]]; then
             set_job_status "$(say 'UPLOAD: FEHLER – Kein Panzerbackup-Image (*.img.zst[.gpg] / *.pzb) gefunden' 'UPLOAD: ERROR – No Panzerbackup image (*.img.zst[.gpg] / *.pzb) found')"
             echo -e "${R}$(say '✗ FEHLER: Kein Panzerbackup-Image (*.img.zst[.gpg] / *.pzb) gefunden' '✗ ERROR: No Panzerbackup image (*.img.zst[.gpg] / *.pzb) found')${NC}" | tee -a "$LOG_FILE"
             return 1
         fi
     fi
 
-    local archive_prefix keep_setting prune_pattern archive_name
-    archive_prefix="$(get_archive_prefix_for_source "$src_dir")"
-
-    if [[ "$is_panzer" == "yes" ]]; then
-        keep_setting="${KEEP_LAST_PANZERBACKUP:-3}"
-        prune_pattern="${archive_prefix}-*"
+    local keep_setting="$KEEP_LAST" prune_pattern archive_name
+    if [[ "$is_panzer" == yes ]]; then
+        keep_setting="$KEEP_LAST_PANZERBACKUP"
+        archive_name="$(build_panzer_archive_name "$src_dir" "$latest_img")"
     else
-        keep_setting="${KEEP_LAST:-7}"
-        prune_pattern="${archive_prefix}-*"
+        archive_name="$(build_data_archive_name)"
     fi
+    prune_pattern="$(archive_pattern "$src_dir" "$latest_img")" || return 1
+    # Intentional glob match against the same filter passed to Borg.
+    # shellcheck disable=SC2053
+    [[ "$keep_setting" =~ ^[1-9][0-9]{0,8}$ && "$archive_name" == $prune_pattern ]] || {
+        set_job_status "✗ UPLOAD: ERROR – invalid retention or archive name"
+        return 1
+    }
 
-    if [[ "${PRUNE:-yes}" == "yes" ]] && { [[ "${PRUNE_BEFORE_CREATE:-yes}" == "yes" ]] || [[ -f "$PRUNE_NEEDED_FLAG" ]]; }; then
+    if [[ "$PRUNE" == yes && "$PRUNE_BEFORE_CREATE" == yes ]]; then
         rm -f "$PRUNE_NEEDED_FLAG" 2>/dev/null || true
         set_job_status "$(say 'UPLOAD: Prune/Compact (vorher)...' 'UPLOAD: Prune/Compact (pre)...')"
         echo "$(say '┌─ SMART-PRUNE (vor Upload) ────────────────────────────┐' '┌─ SMART PRUNE (before upload) ────────────────────────┐')" | tee -a "$LOG_FILE"
@@ -1728,19 +1702,15 @@ worker_upload() {
         echo "$(say "│ Keep last: ${keep_setting}" "│ Keep last: ${keep_setting}")" | tee -a "$LOG_FILE"
         echo "$(say '└───────────────────────────────────────────────────────┘' '└───────────────────────────────────────────────────────┘')" | tee -a "$LOG_FILE"
 
-        "${BORG_NICE[@]}" borg prune --lock-wait "$BORG_LOCK_WAIT" --list --glob-archives "${prune_pattern}" --keep-last "${keep_setting}" "$REPO" 2>&1 | tee -a "$LOG_FILE" || true
-        stop_requested || "${BORG_NICE[@]}" borg compact --lock-wait "$BORG_LOCK_WAIT" "$REPO" 2>&1 | tee -a "$LOG_FILE" || true
+        if ! run_retention "$prune_pattern" "$keep_setting" && ! stop_requested; then
+            set_job_status "$(say '✗ UPLOAD: Bereinigung vor Upload fehlgeschlagen' '✗ UPLOAD: Pre-upload cleanup failed')"
+            return 1
+        fi
         echo "" | tee -a "$LOG_FILE"
         if stop_requested; then
             finish_stopped_job UPLOAD
             return 130
         fi
-    fi
-
-    if [[ "$is_panzer" == "yes" ]]; then
-        archive_name="$(build_panzer_archive_name "$src_dir")"
-    else
-        archive_name="$(build_data_archive_name)"
     fi
 
     set_job_status "$(say "UPLOAD: ${archive_name} läuft..." "UPLOAD: ${archive_name} running...")"
@@ -1814,8 +1784,10 @@ worker_upload() {
 
         if [[ "${PRUNE_AFTER_CREATE:-yes}" == "yes" && "${PRUNE:-yes}" == "yes" ]]; then
             set_job_status "$(say 'UPLOAD: Prune/Compact (nachher)...' 'UPLOAD: Prune/Compact (post)...')"
-            "${BORG_NICE[@]}" borg prune --lock-wait "$BORG_LOCK_WAIT" --list --glob-archives "${prune_pattern}" --keep-last "${keep_setting}" "$REPO" 2>&1 | tee -a "$LOG_FILE" || true
-            stop_requested || "${BORG_NICE[@]}" borg compact --lock-wait "$BORG_LOCK_WAIT" "$REPO" 2>&1 | tee -a "$LOG_FILE" || true
+            if ! run_retention "$prune_pattern" "$keep_setting" && ! stop_requested; then
+                set_job_status "$(say '✓ UPLOAD: Gespeichert – FEHLER bei Bereinigung' '✓ UPLOAD: Stored – cleanup ERROR')"
+                return 1
+            fi
             if stop_requested; then
                 # The archive is committed; only the cleanup was cut short.
                 set_job_status "$(upload_done_cleanup_cut_status)"
@@ -2083,7 +2055,10 @@ KEEP_LAST="${KEEP_LAST}"
 KEEP_LAST_PANZERBACKUP="${KEEP_LAST_PANZERBACKUP}"
 PANZERBACKUP_ARCHIVE_NAME="${PANZERBACKUP_ARCHIVE_NAME}"
 UI_LANG="${UI_LANG}"
-AUTO_ACCEPT_HOSTKEY="yes"
+AUTO_ACCEPT_HOSTKEY="${AUTO_ACCEPT_HOSTKEY}"
+PRUNE="${PRUNE}"
+PRUNE_BEFORE_CREATE="${PRUNE_BEFORE_CREATE}"
+PRUNE_AFTER_CREATE="${PRUNE_AFTER_CREATE}"
 SSH_SERVER_ALIVE_INTERVAL="${SSH_SERVER_ALIVE_INTERVAL}"
 SSH_SERVER_ALIVE_COUNT_MAX="${SSH_SERVER_ALIVE_COUNT_MAX}"
 SSH_TCP_KEEPALIVE="${SSH_TCP_KEEPALIVE}"
@@ -2720,36 +2695,6 @@ while true; do
                     continue
                 fi
                 
-                rm -f "$PRUNE_NEEDED_FLAG" 2>/dev/null || true
-                
-                if [[ "${PRUNE:-yes}" == "yes" ]]; then
-                    if ! test_connection; then
-                        pause
-                        continue
-                    fi
-                    
-                    # show_prune_preview returns 2 on purpose ("archives to delete").
-                    # Under set -e + ERR trap a bare call would end the script.
-                    prune_rc=0
-                    show_prune_preview "$SRC_DIR" || prune_rc=$?
-                    
-                    if (( prune_rc == 1 )); then
-                        echo "$(say 'Upload abgebrochen.' 'Upload cancelled.')"
-                        pause
-                        continue
-                    elif (( prune_rc == 2 )); then
-                        read -r -p "$(say 'Alte Backups wie gezeigt löschen? (JA zum Bestätigen): ' 'Delete old backups as shown? (type YES to confirm): ')" prune_confirm
-                        if [[ "$prune_confirm" != "JA" && "$prune_confirm" != "YES" ]]; then
-                            echo "$(say 'Löschvorgang abgebrochen. Upload wird nicht gestartet.' 'Deletion cancelled. Upload will not start.')"
-                            pause
-                            continue
-                        fi
-                        touch "$PRUNE_NEEDED_FLAG"
-                    fi
-                fi
-                
-                echo ""
-
                 UPLOAD_IMAGE=""
                 if is_panzerbackup_source "$SRC_DIR"; then
                     latest_img_preview="$(panzer_newest_image "$SRC_DIR" || true)"
@@ -2773,13 +2718,46 @@ while true; do
                         echo "$(say '  das eine Weile) und überträgt dann nur, was noch fehlt.' '  a while) and then only transfers what is still missing.')"
                         echo ""
                     fi
-                    if [[ -n "$latest_img_preview" ]]; then
+                    UPLOAD_IMAGE="$latest_img_preview"
+                    if [[ -n "$latest_img_preview" && -f "$latest_img_preview" ]]; then
+                        SRC_DIR="$(dirname -- "$latest_img_preview")"
                         echo -e "${C}$(say 'Lokale Datei für Upload:' 'Local file for upload:')${NC} $(basename -- "$latest_img_preview")"
                     else
                         echo -e "${Y}$(say '⚠ Kein Panzerbackup-Image (*.img.zst[.gpg] / *.pzb) im Quellverzeichnis gefunden' '⚠ No Panzerbackup image (*.img.zst[.gpg] / *.pzb) found in source directory')${NC}"
+                        pause
+                        continue
                     fi
                     echo ""
                 fi
+
+                rm -f "$PRUNE_NEEDED_FLAG" 2>/dev/null || true
+
+                if [[ "${PRUNE:-yes}" == "yes" ]]; then
+                    if ! test_connection; then
+                        pause
+                        continue
+                    fi
+
+                    # show_prune_preview returns 2 on purpose ("archives to delete").
+                    # Under set -e + ERR trap a bare call would end the script.
+                    prune_rc=0
+                    show_prune_preview "$SRC_DIR" "$UPLOAD_IMAGE" || prune_rc=$?
+
+                    if (( prune_rc == 1 )); then
+                        echo "$(say 'Upload abgebrochen.' 'Upload cancelled.')"
+                        pause
+                        continue
+                    elif (( prune_rc == 2 )); then
+                        read -r -p "$(say 'Alte Backups wie gezeigt löschen? (JA zum Bestätigen): ' 'Delete old backups as shown? (type YES to confirm): ')" prune_confirm
+                        if [[ "$prune_confirm" != "JA" && "$prune_confirm" != "YES" ]]; then
+                            echo "$(say 'Löschvorgang abgebrochen. Upload wird nicht gestartet.' 'Deletion cancelled. Upload will not start.')"
+                            pause
+                            continue
+                        fi
+                    fi
+                fi
+
+                echo ""
 
                 read -r -p "$(say 'Jetzt Upload starten? (j/n): ' 'Start upload now? (y/n): ')" yn
                 if [[ "$yn" =~ ^[jJyY] ]]; then

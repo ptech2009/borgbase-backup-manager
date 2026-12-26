@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here.
 
+## v1.8.25 - 2026-12-26
+
+- Show the archives selected for deletion before creation and after a successful upload. With a retention of one, the previous copy now appears in the second list.
+- Use the selected image for resume, naming and pruning. Match the exact series and timestamp so that cleaning up `web` leaves `web-dev` alone.
+- Stop on missing images and report failed prune or compact operations. Preserve both prune settings in the wizard.
+- Read known keys from the manager configuration as data. Move settings from a working-directory `.env` into `~/.config/borgbase-backup-manager/borgbase-manager.env`.
+- Check each Bash file in CI and exercise retention against a disposable Borg repository.
+
 ## v1.8.24 - 2026-12-22
 
 - Fixed: option 1 (Upload) seemed to hang when other backups, such as Timeshift snapshots, were on the backup disk. The size display measured the whole disk with `du`. It now adds up only the files that are uploaded (image, checksum, partition table, log) and shows the file name. For data backups the measurement is limited to 15 seconds.

@@ -169,7 +169,6 @@ prune_case_rc="$(
     set -eE
     trap 'echo "ERR trap: $BASH_COMMAND" >&2; exit 99' ERR
     is_panzerbackup_source() { return 0; }
-    get_archive_prefix_for_source() { echo panzerbackup-test; }
     borg_list_cmd() { echo list; }
     borg_with_ssh() { printf '%s\n' panzerbackup-test-2026-12-11 panzerbackup-test-2026-12-20; }
     KEEP_LAST_PANZERBACKUP=1
@@ -224,3 +223,42 @@ worker_out="$(
 [[ "$worker_out" == *'No Panzerbackup image'* ]] || fail 'missing image not reported'
 [[ ! -e "$test_dir/calls" ]] || fail 'borg was called although no image exists'
 echo 'PASS: missing image stops the upload before anything is deleted'
+(
+    cd "$test_dir"
+    printf 'touch unexpected\n' > .env
+    # shellcheck disable=SC2016
+    printf '%s\n' 'KEEP_LAST=3 # note' 'SRC_DIR="$HOME/a b"' 'UI_LANG="$(touch unexpected)"' > "$ENV_FILE"
+    load_env
+    assert_eq "$KEEP_LAST" 3 'retention parsed'
+    assert_eq "$SRC_DIR" "$HOME/a b" 'home path'
+    [[ ! -e unexpected ]] || fail 'executed configuration'
+)
+echo 'PASS configuration is data, working-directory .env ignored'
+if command -v borg >/dev/null 2>&1; then
+    REPO="$test_dir/retention"
+    borg init --encryption=none "$REPO"
+    SRC_DIR="$test_dir/series"
+    mkdir -p "$SRC_DIR"
+    UPLOAD_IMAGE="$SRC_DIR/panzer_web_2026-01-01_00-00-00.pzb"
+    echo demo > "$UPLOAD_IMAGE"
+    touch -d yesterday "$UPLOAD_IMAGE"
+    touch "$SRC_DIR/panzer_web-dev_2026-01-02_00-00-00.pzb"
+    setup_borg_env() { :; }
+    worker_register() { :; }
+    start_lock_watchdog() { :; }
+    prior=panzerbackup-web-2026-01-01-000000
+    neighbor=panzerbackup-web-dev-2026-01-01-000000
+    borg create "$REPO::$prior" "$UPLOAD_IMAGE"
+    borg create "$REPO::$neighbor" "$UPLOAD_IMAGE"
+    KEEP_LAST_PANZERBACKUP=1
+    prune_rc=0
+    show_prune_preview "$SRC_DIR" "$UPLOAD_IMAGE" > "$test_dir/preview" || prune_rc=$?
+    assert_eq "$prune_rc" 2 'confirmation before post-prune'
+    grep -Fq "$prior" "$test_dir/preview" || fail 'old archive missing from preview'
+    grep -Fq "$neighbor" "$test_dir/preview" && fail 'other host in preview'
+    worker_upload "$SRC_DIR" > /dev/null || fail 'resumed upload'
+    left="$(borg list --short "$REPO")"
+    [[ "$left" != *"$prior"* && "$left" == *"$neighbor"* ]] || fail 'host isolation'
+    assert_eq "$(grep -cE '^panzerbackup-web-[0-9]' <<< "$left")" 1 'correct resumed host'
+    echo 'PASS post-prune preview, selected image and overlapping host names'
+fi

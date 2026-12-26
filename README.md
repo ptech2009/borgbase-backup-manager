@@ -2,7 +2,7 @@
 
 A secure, production-ready backup management tool for uploading and downloading Panzerbackup artifacts to/from BorgBase repositories using BorgBackup.
 
-[![Version](https://img.shields.io/badge/version-1.8.24-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.8.25-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Bash](https://img.shields.io/badge/Bash-4.0%2B-green.svg)](https://www.gnu.org/software/bash/)
 [![BorgBackup](https://img.shields.io/badge/BorgBackup-1.2%2B-blue.svg)](https://www.borgbackup.org/)
@@ -20,9 +20,9 @@ A secure, production-ready backup management tool for uploading and downloading 
 - **⚠️ Intelligent Lock Handling**: Repository locks treated as warnings (OK if own job running)
 
 ### Space Optimization & Smart Cleanup
-- **💾 Space-First Strategy**: Runs Prune/Compact **BEFORE** Create to free up space first
+- Optional cleanup before creation and after successful uploads
 - **🎯 Smart Prune Policies**: Different retention rules for Panzerbackup (keep 1) vs. Data backups (keep 14)
-- **🔍 Interactive Prune Preview**: Shows what will be deleted before upload
+- Separate deletion previews for both cleanup phases
 - **🗑️ Manual Cleanup Option**: Select and delete specific archives immediately
 - **⚙️ Unattended Prune**: Automatic cleanup in non-interactive mode
 - **🧹 Compact Operation**: Automatic repository compaction after pruning
@@ -155,15 +155,10 @@ Q. **Quit**
 
 When you select **Upload** from the menu:
 
-1. **Source Detection**: Auto-detects newest Panzerbackup mount
-2. **Prune Preview** (if enabled):
-   - Shows what will be deleted based on retention policies
-   - Options:
-     - **Manual Selection**: Pick specific archives to delete immediately
-     - **Automatic Prune**: Accept suggested deletions (runs before upload)
-     - **Skip**: Continue without pruning
-3. **Upload Confirmation**: Final prompt before starting
-4. **Background Execution**: Upload runs in background with live progress
+1. Select the source and choose whether to resume an interrupted upload.
+2. Review the archives listed for deletion before and after the upload. The preview reflects the current repository contents. Concurrent changes may affect the final selection.
+3. Confirm planned deletions and the upload. Declining a planned deletion cancels this upload.
+4. Follow the background job in the live progress view. A failed cleanup is reported separately.
 
 The menu shows a **What now?** box under the status lines whenever there is something to do or to know, for example after a reboot during an upload.
 
@@ -182,19 +177,19 @@ KEEP_LAST_PANZERBACKUP=1
 PANZERBACKUP_ARCHIVE_NAME="panzerbackup-{hostname}-{date}"
 ```
 
-**How it works:**
-- Archives matching the Panzerbackup name pattern use `KEEP_LAST_PANZERBACKUP`
-- All other archives use `KEEP_LAST`
-- Prune runs **before** creating new archives to free up space
-- Compact operation follows to reclaim disk space
+Each series uses its own retention count. The filter matches the selected image’s host and the configured template with a `YYYY-MM-DD-HHMMSS` timestamp. Other archive names, including older formats, may need manual review.
+
+With `KEEP_LAST_PANZERBACKUP=1` and one existing archive, the default policy deletes that archive after the next successful upload. Set `PRUNE=no` to disable both automatic cleanup phases. Each enabled prune is followed by compact.
 
 ### Advanced Configuration
 
-Key environment variables in `borgbase-manager.env`:
+Use `~/.config/borgbase-backup-manager/borgbase-manager.env` (or the equivalent path below `XDG_CONFIG_HOME`). The manager reads known keys as literal values. Use absolute paths or `~/` for local paths. A working-directory `.env` is ignored.
 
 ```bash
 # Space optimization
-PRUNE_BEFORE_CREATE=yes          # Prune before upload (default: yes)
+PRUNE=yes                        # Enable automatic cleanup
+PRUNE_BEFORE_CREATE=yes          # Prune before upload
+PRUNE_AFTER_CREATE=yes           # Prune after successful upload
 BORG_CHECKPOINT_INTERVAL=300     # Checkpoint interval in seconds
 
 # Connection settings
