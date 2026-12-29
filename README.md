@@ -2,7 +2,7 @@
 
 A secure, production-ready backup management tool for uploading and downloading Panzerbackup artifacts to/from BorgBase repositories using BorgBackup.
 
-[![Version](https://img.shields.io/badge/version-1.8.27-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.8.28-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Bash](https://img.shields.io/badge/Bash-4.0%2B-green.svg)](https://www.gnu.org/software/bash/)
 [![BorgBackup](https://img.shields.io/badge/BorgBackup-1.2%2B-blue.svg)](https://www.borgbackup.org/)
@@ -152,6 +152,8 @@ S. **Stop Running Job** - Only shown while a job runs; also `s` in the live view
 D. **Diagnose Runtime/Transfer** - Show recent progress and sample the job's SSH transfer rate
 U. **Check for and install updates** - Show the installed and latest release versions, then ask before downloading an update
 Q. **Quit**
+
+The **Job** and **Repo** lines in the menu and live view follow the language you choose at startup. You can reopen the manager in another language while a transfer runs. The archive name, attempt counter and elapsed time stay visible. New background jobs use the selected language for their logs. Existing log entries keep their original wording.
 
 ### Signed updates
 

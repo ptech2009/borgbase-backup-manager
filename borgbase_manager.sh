@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BorgBase Backup Manager v1.8.27
+# BorgBase Backup Manager v1.8.28
 #
 # Features / Fixes:
 # - SECURITY FIX: Uses BORG_PASSCOMMAND to prevent environment leak
@@ -50,7 +50,7 @@ fi
 
 # -------------------- UI constants --------------------
 APP_NAME="BorgBase Backup Manager"
-APP_VERSION="v1.8.27"
+APP_VERSION="v1.8.28"
 
 strip_ansi() { sed -r 's/\x1B\[[0-9;]*[mK]//g'; }
 
@@ -245,6 +245,99 @@ atomic_write() {
 set_job_status() { atomic_write "$JOB_STATUS_FILE" "$1"; }
 set_conn_status() { atomic_write "$CONN_STATUS_FILE" "$1"; }
 
+# Keep the single-line status format readable by older workers. The same
+# translations are used to write a status and to display it in another session.
+declare -A STATUS_DE=() STATUS_EN=()
+status_pair() { STATUS_DE[$1]="$2"; STATUS_EN[$1]="$3"; }
+status_pair passphrase_missing 'FEHLER: Repo-Passphrase fehlt.' 'ERROR: Missing repo passphrase.'
+status_pair hostkey_error 'FEHLER: SSH Hostkey Problem. Bitte known_hosts prüfen.' 'ERROR: SSH hostkey problem. Please check known_hosts.'
+status_pair ssh_auth_failed 'FEHLER: SSH Auth fehlgeschlagen.' 'ERROR: SSH auth failed.'
+status_pair ssh_test_failed 'FEHLER: SSH Test fehlgeschlagen.' 'ERROR: SSH test failed.'
+status_pair repo_busy 'OK: Repo erreichbar (BUSY).' 'OK: Repo reachable (BUSY).'
+status_pair repo_locked 'WARNUNG: Repo gesperrt (Lock-Timeout).' 'WARNING: Repo locked (timeout).'
+status_pair repo_damaged 'FEHLER: Repo beschädigt – borg check --repair nötig.' 'ERROR: Repo damaged – borg check --repair needed.'
+status_pair connected 'OK: Verbindung erfolgreich hergestellt.' 'OK: Connection established successfully.'
+status_pair connection_failed 'FEHLER: Repo-Verbindung fehlgeschlagen.' 'ERROR: Repo connection failed.'
+
+status_pair image_missing '✗ UPLOAD: Image fehlt – Backup-Platte prüfen' '✗ UPLOAD: Image missing – check backup drive'
+status_pair upload_preparing 'UPLOAD: Wird vorbereitet...' 'UPLOAD: Preparing...'
+status_pair upload_setup_failed 'UPLOAD: FEHLER – Borg-Setup fehlgeschlagen' 'UPLOAD: ERROR – Borg setup failed'
+status_pair source_missing 'UPLOAD: FEHLER – Quelle nicht gefunden' 'UPLOAD: ERROR – source not found'
+status_pair no_image 'UPLOAD: FEHLER – Kein Panzerbackup-Image (*.img.zst[.gpg] / *.pzb) gefunden' 'UPLOAD: ERROR – No Panzerbackup image (*.img.zst[.gpg] / *.pzb) found'
+status_pair check_image '✗ UPLOAD: Image prüfen – siehe Log' '✗ UPLOAD: Check image – see log'
+status_pair pre_cleanup 'UPLOAD: Prune/Compact (vorher)...' 'UPLOAD: Prune/Compact (pre)...'
+status_pair pre_cleanup_failed '✗ UPLOAD: Bereinigung vor Upload fehlgeschlagen' '✗ UPLOAD: Pre-upload cleanup failed'
+status_pair verify_image 'UPLOAD: Prüfe Image im Archiv...' 'UPLOAD: Checking archived image...'
+status_pair upload_done '✓ UPLOAD: Abgeschlossen' '✓ UPLOAD: Finished'
+status_pair post_cleanup 'UPLOAD: Prune/Compact (nachher)...' 'UPLOAD: Prune/Compact (post)...'
+status_pair cleanup_failed '✓ UPLOAD: Gespeichert – FEHLER bei Bereinigung' '✓ UPLOAD: Stored – cleanup ERROR'
+status_pair upload_failed '✗ UPLOAD: FEHLER – siehe Log' '✗ UPLOAD: ERROR – see log'
+
+status_pair download_preparing 'DOWNLOAD: Wird vorbereitet...' 'DOWNLOAD: Preparing...'
+status_pair download_setup_failed 'DOWNLOAD: FEHLER – Borg-Setup fehlgeschlagen' 'DOWNLOAD: ERROR – Borg setup failed'
+status_pair destination_missing 'DOWNLOAD: FEHLER – Zielverzeichnis nicht erreichbar' 'DOWNLOAD: ERROR – destination not accessible'
+status_pair download_done '✓ DOWNLOAD: Abgeschlossen' '✓ DOWNLOAD: Finished'
+status_pair download_failed '✗ DOWNLOAD: FEHLER – siehe Log' '✗ DOWNLOAD: ERROR – see log'
+
+status_pair repair_repo 'REPARATUR: Repository läuft...' 'REPAIR: repository running...'
+status_pair repair_repo_failed 'FEHLER: Repo-Reparatur fehlgeschlagen.' 'ERROR: Repo repair failed.'
+status_pair repair_archives 'REPARATUR: Archive laufen...' 'REPAIR: archives running...'
+status_pair repair_archives_failed 'FEHLER: Archiv-Reparatur fehlgeschlagen.' 'ERROR: Archive repair failed.'
+
+status_pair invalid_retention '✗ UPLOAD: FEHLER – Ungültige Aufbewahrungseinstellung oder ungültiger Archivname' '✗ UPLOAD: ERROR – invalid retention or archive name'
+status_pair cleanup_interrupted '✓ UPLOAD: Abgeschlossen (nur Aufräumen unterbrochen)' '✓ UPLOAD: Finished (only cleanup interrupted)'
+status_pair upload_lock_broken '✗ UPLOAD: ABGEBROCHEN – Repo-Lock von anderem Programm gebrochen – mit 1 fortsetzen' '✗ UPLOAD: ABORTED – repo lock broken by another program – resume with 1'
+status_pair upload_stopped '✗ UPLOAD: GESTOPPT (manuell) – mit 1 fortsetzen' '✗ UPLOAD: STOPPED (manually) – resume with 1'
+status_pair download_lock_broken '✗ DOWNLOAD: ABGEBROCHEN – Repo-Lock von anderem Programm gebrochen – mit 2 neu starten' '✗ DOWNLOAD: ABORTED – repo lock broken by another program – start again with 2'
+status_pair download_stopped '✗ DOWNLOAD: GESTOPPT (manuell) – mit 2 neu starten' '✗ DOWNLOAD: STOPPED (manually) – start again with 2'
+
+status_text() {
+    local de en
+    case "$1" in
+        started) de="JOB gestartet (PID: $2)"; en="Job started (PID: $2)" ;;
+        retry)   de="UPLOAD: Warte auf Neuversuch $2..."; en="UPLOAD: Waiting for retry $2..." ;;
+        attempt) de="UPLOAD: $2 läuft (Versuch $3)..."; en="UPLOAD: $2 running (attempt $3)..." ;;
+        running) de="$2: $3 läuft..."; en="$2: $3 running..." ;;
+        *) de="${STATUS_DE[$1]}"; en="${STATUS_EN[$1]}" ;;
+    esac
+    if [[ "$UI_LANG" == en ]]; then printf '%s\n' "$en"; else printf '%s\n' "$de"; fi
+}
+
+# Match entire messages. Never substitute words inside archive names or
+# rewrite the worker's files just because a viewer chose another language.
+localize_status_text() {
+    local s="$1" key
+    local started='^(JOB gestartet|Job started) \(PID: ([0-9]+)\)$'
+    local retry='^UPLOAD: (Warte auf Neuversuch|Waiting for retry) ([0-9]+/[0-9]+)\.\.\.$'
+    local attempt='^UPLOAD: (.*) (läuft \(Versuch|running \(attempt) ([0-9]+/[0-9]+)\)\.\.\.$'
+    local running='^(UPLOAD|DOWNLOAD): (.*) (läuft|running)\.\.\.$'
+    local interrupted='^✗ (UPLOAD|DOWNLOAD|JOB): (UNTERBROCHEN|INTERRUPTED) \((Neustart/Abbruch|reboot/abort|rc=[0-9]+)\) – (mit 1 fortsetzen|resume with 1|bitte erneut starten|please start again)$'
+    if [[ "$s" =~ $attempt ]]; then
+        status_text attempt "${BASH_REMATCH[1]}" "${BASH_REMATCH[3]}"
+    elif [[ "$s" =~ $running ]]; then
+        status_text running "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    elif [[ "$s" =~ $retry ]]; then
+        status_text retry "${BASH_REMATCH[2]}"
+    elif [[ "$s" =~ $started ]]; then
+        status_text started "${BASH_REMATCH[2]}"
+    elif [[ "$s" =~ $interrupted ]]; then
+        local kind="${BASH_REMATCH[1]}" reason="${BASH_REMATCH[3]}"
+        if [[ "$reason" == rc=* ]]; then
+            interrupted_job_status "$kind" "$reason" "$reason"
+        else
+            interrupted_job_status "$kind" "Neustart/Abbruch" "reboot/abort"
+        fi
+    else
+        for key in "${!STATUS_DE[@]}"; do
+            if [[ "$s" == "${STATUS_DE[$key]}" || "$s" == "${STATUS_EN[$key]}" ]]; then
+                status_text "$key"
+                return
+            fi
+        done
+        printf '%s\n' "$s"
+    fi
+}
+
 # A status that claims a job is in progress (not finished, not failed).
 job_status_is_active() {
     local s="$1"
@@ -273,8 +366,7 @@ interrupted_job_status() {
 
 upload_done_cleanup_cut_status() {
     touch "$PRUNE_NEEDED_FLAG" 2>/dev/null || true
-    say "✓ UPLOAD: Abgeschlossen (nur Aufräumen unterbrochen)" \
-        "✓ UPLOAD: Finished (only cleanup interrupted)"
+    status_text cleanup_interrupted
 }
 
 # Did the most recent upload in the log reach "UPLOAD SUCCESSFUL"? Reads the
@@ -350,7 +442,7 @@ check_panzer_source() {
 get_job_status() {
     reconcile_job_status
     if [[ -s "$JOB_STATUS_FILE" ]]; then
-        tail -n1 "$JOB_STATUS_FILE"
+        localize_status_text "$(tail -n1 "$JOB_STATUS_FILE")"
     else
         say "Kein Job aktiv." "No job active."
     fi
@@ -358,7 +450,7 @@ get_job_status() {
 
 get_conn_status() {
     if [[ -s "$CONN_STATUS_FILE" ]]; then
-        tail -n1 "$CONN_STATUS_FILE"
+        localize_status_text "$(tail -n1 "$CONN_STATUS_FILE")"
     else
         say "Repo/Verbindung: nicht getestet." "Repo/connection: not tested."
     fi
@@ -374,33 +466,28 @@ get_job_status_formatted() {
             dur=$((now - start))
             s="${s} ($(format_duration "$dur"))"
         else
-            s="${s} (running)"
+            s="${s} ($(say 'läuft' 'running'))"
         fi
     fi
-    if [[ "$s" == *"FEHLER"* || "$s" == *"ERROR"* || "$s" == *"failed"* ]]; then
-        echo "${R}${s}${NC}"
-    elif [[ "$s" == *"WARN"* || "$s" == *"gesperrt"* || "$s" == *"locked"* || "$s" == *"BUSY"* ]]; then
-        echo "${Y}${s}${NC}"
-    elif [[ "$s" == *"Abgeschlossen"* || "$s" == *"Finished"* || "$s" == OK* ]]; then
-        echo "${G}${s}${NC}"
-    elif [[ "$s" == *"UPLOAD"* || "$s" == *"DOWNLOAD"* ]]; then
-        echo "${Y}${s}${NC}"
-    else
-        echo "$s"
-    fi
+    # Only the status prefix determines the colour. Archive names can
+    # contain words such as "ERROR" or "Finished".
+    case "$s" in
+        ✗*|"UPLOAD: FEHLER – "*|"DOWNLOAD: FEHLER – "*|"UPLOAD: ERROR – "*|"DOWNLOAD: ERROR – "*|\
+        "✓ UPLOAD: Gespeichert – FEHLER"*|"✓ UPLOAD: Stored – cleanup ERROR"*) printf '%s\n' "${R}${s}${NC}" ;;
+        ✓*) printf '%s\n' "${G}${s}${NC}" ;;
+        UPLOAD:*|DOWNLOAD:*) printf '%s\n' "${Y}${s}${NC}" ;;
+        *) printf '%s\n' "$s" ;;
+    esac
 }
 
 get_conn_status_formatted() {
     local s; s="$(get_conn_status)"
-    if [[ "$s" == *"FEHLER"* || "$s" == *"ERROR"* || "$s" == *"failed"* ]]; then
-        echo "${R}${s}${NC}"
-    elif [[ "$s" == *"WARN"* || "$s" == *"gesperrt"* || "$s" == *"locked"* || "$s" == *"BUSY"* ]]; then
-        echo "${Y}${s}${NC}"
-    elif [[ "$s" == *"Verbindung erfolgreich"* || "$s" == *"Connection established"* || "$s" == OK* ]]; then
-        echo "${G}${s}${NC}"
-    else
-        echo "$s"
-    fi
+    case "$s" in
+        FEHLER:*|ERROR:*) printf '%s\n' "${R}${s}${NC}" ;;
+        WARN*|*"(BUSY)"*) printf '%s\n' "${Y}${s}${NC}" ;;
+        OK:*) printf '%s\n' "${G}${s}${NC}" ;;
+        *) printf '%s\n' "$s" ;;
+    esac
 }
 
 # -------------------- Process tracking --------------------
@@ -546,16 +633,10 @@ request_job_stop() {
 }
 
 stopped_job_status() {
-    local kind="$1" again_de="mit 1 fortsetzen" again_en="resume with 1"
-    if [[ "$kind" == "DOWNLOAD" ]]; then
-        again_de="mit 2 neu starten"; again_en="start again with 2"
-    fi
     if [[ "$(stop_reason)" == "lock_broken" ]]; then
-        say "✗ ${kind}: ABGEBROCHEN – Repo-Lock von anderem Programm gebrochen – ${again_de}" \
-            "✗ ${kind}: ABORTED – repo lock broken by another program – ${again_en}"
+        status_text "${1,,}_lock_broken"
     else
-        say "✗ ${kind}: GESTOPPT (manuell) – ${again_de}" \
-            "✗ ${kind}: STOPPED (manually) – ${again_en}"
+        status_text "${1,,}_stopped"
     fi
 }
 
@@ -614,13 +695,12 @@ run_upload_create() {
     while (( ++attempt <= max )); do
         stop_requested && return 130
         if (( attempt > 1 )); then
-            set_job_status "$(say "UPLOAD: Warte auf Neuversuch ${attempt}/${max}..." "UPLOAD: Waiting for retry ${attempt}/${max}...")"
+            set_job_status "$(status_text retry "$attempt/$max")"
             echo "$(say "Netzwerkfehler – Neuversuch ${attempt}/${max} in ${UPLOAD_RETRY_DELAY}s; vorhandene Chunks werden wiederverwendet." \
                         "Network error – retry ${attempt}/${max} in ${UPLOAD_RETRY_DELAY}s; existing chunks will be reused.")" | tee -a "$LOG_FILE"
             retry_wait "$UPLOAD_RETRY_DELAY" || return 130
         fi
-        set_job_status "$(say "UPLOAD: ${archive_name} läuft (Versuch ${attempt}/${max})..." \
-                            "UPLOAD: ${archive_name} running (attempt ${attempt}/${max})...")"
+        set_job_status "$(status_text attempt "$archive_name" "$attempt/$max")"
         started="$(date +%s)"
         echo "$(say "Upload-Versuch ${attempt}/${max} gestartet" "Upload attempt ${attempt}/${max} started"): $(date -Is)" | tee -a "$LOG_FILE"
         create_out="$(mktemp)"
@@ -928,7 +1008,7 @@ setup_borg_env() {
     fi
     
     if ! load_repo_passphrase; then
-        set_conn_status "$(say 'FEHLER: Repo-Passphrase fehlt.' 'ERROR: Missing repo passphrase.')"
+        set_conn_status "$(status_text passphrase_missing)"
         return 1
     fi
     
@@ -1283,16 +1363,16 @@ test_ssh_auth() {
     echo "$out" >> "$LOG_FILE" 2>/dev/null || true
     
     if echo "$out" | grep -qiE 'host key verification failed|remote host identification has changed'; then
-        set_conn_status "$(say 'FEHLER: SSH Hostkey Problem. Bitte known_hosts prüfen.' 'ERROR: SSH hostkey problem. Please check known_hosts.')"
+        set_conn_status "$(status_text hostkey_error)"
         echo -e "${R}$(say 'FEHLER: SSH Hostkey-Verifikation fehlgeschlagen!' 'ERROR: SSH host key verification failed!')${NC}"
         echo -e "${Y}$(say "  → Tipp: Führe manuell aus: ssh-keyscan -t ed25519 ${host} >> ${SSH_KNOWN_HOSTS}" \
             "  → Hint: Run manually: ssh-keyscan -t ed25519 ${host} >> ${SSH_KNOWN_HOSTS}")${NC}"
         return 1
     fi
     if echo "$out" | grep -qiE 'permission denied|no supported authentication methods'; then
-        set_conn_status "$(say 'FEHLER: SSH Auth fehlgeschlagen.' 'ERROR: SSH auth failed.')"; return 1
+        set_conn_status "$(status_text ssh_auth_failed)"; return 1
     fi
-    echo "$out" | grep -qiE '^borg ' || { set_conn_status "$(say 'FEHLER: SSH Test fehlgeschlagen.' 'ERROR: SSH test failed.')"; return 1; }
+    echo "$out" | grep -qiE '^borg ' || { set_conn_status "$(status_text ssh_test_failed)"; return 1; }
     return 0
 }
 
@@ -1306,10 +1386,10 @@ test_borg_repo() {
     
     if echo "$out" | grep -qiE 'Failed to create/acquire the lock|lock\.exclusive|timeout'; then
         if is_running; then
-            set_conn_status "$(say 'OK: Repo erreichbar (BUSY).' 'OK: Repo reachable (BUSY).')"
+            set_conn_status "$(status_text repo_busy)"
             return 0
         fi
-        set_conn_status "$(say 'WARNUNG: Repo gesperrt (Lock-Timeout).' 'WARNING: Repo locked (timeout).')"
+        set_conn_status "$(status_text repo_locked)"
         return 2
     fi
     # Show borg's own error instead of a bare "connection failed".
@@ -1322,7 +1402,7 @@ test_borg_repo() {
     # Index points to a segment that is gone: the repo is damaged (typically
     # two clients writing at once after a "borg break-lock"), not the link.
     if echo "$out" | grep -qE "FileNotFoundError.*/data/[0-9]+/[0-9]+|IntegrityError|Index object count mismatch"; then
-        set_conn_status "$(say 'FEHLER: Repo beschädigt – borg check --repair nötig.' 'ERROR: Repo damaged – borg check --repair needed.')"
+        set_conn_status "$(status_text repo_damaged)"
         echo -e "${Y}$(say '  → Verbindung steht, aber das Repo ist beschädigt (Index verweist auf fehlende Daten).' \
                            '  → Connection works, but the repo is damaged (index points to missing data).')${NC}"
         echo -e "${Y}$(say '  → Andere Clients (Vorta) pausieren, dann Menüpunkt 12 (Repo reparieren).' \
@@ -1348,7 +1428,7 @@ test_connection() {
     test_borg_repo || conn_rc=$?
     
     if (( conn_rc == 0 )); then
-        set_conn_status "$(say 'OK: Verbindung erfolgreich hergestellt.' 'OK: Connection established successfully.')"
+        set_conn_status "$(status_text connected)"
         echo -e "${G}$(say '✓ Verbindung erfolgreich hergestellt.' '✓ Connection established successfully.')${NC}"
         [[ -n "${SSH_KEY:-}" ]] && echo "  SSH_KEY: $SSH_KEY"
         echo "  REPO: $REPO"
@@ -1360,7 +1440,7 @@ test_connection() {
         echo -e "${R}$(say 'Repo beschädigt.' 'Repo damaged.')${NC}"
         return 1
     else
-        set_conn_status "$(say 'FEHLER: Repo-Verbindung fehlgeschlagen.' 'ERROR: Repo connection failed.')"
+        set_conn_status "$(status_text connection_failed)"
         echo -e "${R}$(say 'Repo-Verbindung fehlgeschlagen.' 'Repo connection failed.')${NC}"
         return 1
     fi
@@ -1752,12 +1832,12 @@ start_detached_worker() {
 
     # Run through bash explicitly: the script may lack the executable bit
     # (started as "bash borgbase_manager.sh").
-    nohup setsid "$BASH" "$0" --worker "$mode" "$@" </dev/null >/dev/null 2>&1 &
+    BORGBASE_WORKER_LANG="${UI_LANG:-de}" nohup setsid "$BASH" "$0" --worker "$mode" "$@" </dev/null >/dev/null 2>&1 &
     local pid=$!
 
     write_pid_record "$pid"
     date +%s > "$START_FILE" 2>/dev/null || true
-    set_job_status "$(say "JOB gestartet (PID: $pid)" "Job started (PID: $pid)")"
+    set_job_status "$(status_text started "$pid")"
 }
 
 # -------------------- Worker: Upload (foreground implementation) --------------------
@@ -1766,7 +1846,7 @@ worker_upload() {
     [[ -n "$UPLOAD_IMAGE" ]] || UPLOAD_IMAGE="$(upload_marker_image)"
     if [[ -n "$UPLOAD_IMAGE" ]]; then
         if [[ ! -f "$UPLOAD_IMAGE" ]]; then
-            set_job_status "$(say '✗ UPLOAD: Image fehlt – Backup-Platte prüfen' '✗ UPLOAD: Image missing – check backup drive')"
+            set_job_status "$(status_text image_missing)"
             return 1
         fi
         src_dir="$(dirname -- "$UPLOAD_IMAGE")"
@@ -1775,7 +1855,7 @@ worker_upload() {
     ensure_logfile_writable
     worker_register
 
-    set_job_status "$(say 'UPLOAD: Wird vorbereitet...' 'UPLOAD: Preparing...')"
+    set_job_status "$(status_text upload_preparing)"
 
     {
         echo ""
@@ -1787,7 +1867,7 @@ worker_upload() {
     } | tee -a "$LOG_FILE"
 
     if ! setup_borg_env; then
-        set_job_status "$(say 'UPLOAD: FEHLER – Borg-Setup fehlgeschlagen' 'UPLOAD: ERROR – Borg setup failed')"
+        set_job_status "$(status_text upload_setup_failed)"
         echo -e "${R}$(say '✗ FEHLER: Borg-Setup fehlgeschlagen' '✗ ERROR: Borg setup failed')${NC}" | tee -a "$LOG_FILE"
         return 1
     fi
@@ -1799,7 +1879,7 @@ worker_upload() {
         fi
     fi
     if [[ -z "$src_dir" || ! -d "$src_dir" ]]; then
-        set_job_status "$(say 'UPLOAD: FEHLER – Quelle nicht gefunden' 'UPLOAD: ERROR – source not found')"
+        set_job_status "$(status_text source_missing)"
         echo -e "${R}$(say '✗ FEHLER: Quellverzeichnis nicht gefunden' '✗ ERROR: Source directory not found')${NC}" | tee -a "$LOG_FILE"
         return 1
     fi
@@ -1819,12 +1899,12 @@ worker_upload() {
             latest_img="$(panzer_newest_image "$src_dir" || true)"
         fi
         if [[ -z "$latest_img" || ! -f "$latest_img" ]]; then
-            set_job_status "$(say 'UPLOAD: FEHLER – Kein Panzerbackup-Image (*.img.zst[.gpg] / *.pzb) gefunden' 'UPLOAD: ERROR – No Panzerbackup image (*.img.zst[.gpg] / *.pzb) found')"
+            set_job_status "$(status_text no_image)"
             echo -e "${R}$(say '✗ FEHLER: Kein Panzerbackup-Image (*.img.zst[.gpg] / *.pzb) gefunden' '✗ ERROR: No Panzerbackup image (*.img.zst[.gpg] / *.pzb) found')${NC}" | tee -a "$LOG_FILE"
             return 1
         fi
         if ! image_stat="$(check_panzer_source "$latest_img" 2>> "$LOG_FILE")"; then
-            set_job_status "$(say '✗ UPLOAD: Image prüfen – siehe Log' '✗ UPLOAD: Check image – see log')"
+            set_job_status "$(status_text check_image)"
             return 1
         fi
     fi
@@ -1840,20 +1920,20 @@ worker_upload() {
     # Intentional glob match against the same filter passed to Borg.
     # shellcheck disable=SC2053
     [[ "$keep_setting" =~ ^[1-9][0-9]{0,8}$ && "$archive_name" == $prune_pattern ]] || {
-        set_job_status "✗ UPLOAD: ERROR – invalid retention or archive name"
+        set_job_status "$(status_text invalid_retention)"
         return 1
     }
 
     if [[ "$is_panzer" == no && "$PRUNE" == yes && "$PRUNE_BEFORE_CREATE" == yes ]]; then
         rm -f "$PRUNE_NEEDED_FLAG" 2>/dev/null || true
-        set_job_status "$(say 'UPLOAD: Prune/Compact (vorher)...' 'UPLOAD: Prune/Compact (pre)...')"
+        set_job_status "$(status_text pre_cleanup)"
         echo "$(say '┌─ SMART-PRUNE (vor Upload) ────────────────────────────┐' '┌─ SMART PRUNE (before upload) ────────────────────────┐')" | tee -a "$LOG_FILE"
         echo "$(say "│ Pattern: ${prune_pattern}" "│ Pattern: ${prune_pattern}")" | tee -a "$LOG_FILE"
         echo "$(say "│ Keep last: ${keep_setting}" "│ Keep last: ${keep_setting}")" | tee -a "$LOG_FILE"
         echo "$(say '└───────────────────────────────────────────────────────┘' '└───────────────────────────────────────────────────────┘')" | tee -a "$LOG_FILE"
 
         if ! run_retention "$prune_pattern" "$keep_setting" && ! stop_requested; then
-            set_job_status "$(say '✗ UPLOAD: Bereinigung vor Upload fehlgeschlagen' '✗ UPLOAD: Pre-upload cleanup failed')"
+            set_job_status "$(status_text pre_cleanup_failed)"
             return 1
         fi
         echo "" | tee -a "$LOG_FILE"
@@ -1863,7 +1943,7 @@ worker_upload() {
         fi
     fi
 
-    set_job_status "$(say "UPLOAD: ${archive_name} läuft..." "UPLOAD: ${archive_name} running...")"
+    set_job_status "$(status_text running UPLOAD "$archive_name")"
 
     echo "$(say '┌─ Erstelle neues Archiv ─────────────────────────────────┐' '┌─ Creating new archive ──────────────────────────────────┐')" | tee -a "$LOG_FILE"
     echo "$(say "│ Archiv-Name: ${archive_name}" "│ Archive name: ${archive_name}")" | tee -a "$LOG_FILE"
@@ -1918,7 +1998,7 @@ worker_upload() {
         run_upload_create "$src_dir" "$archive_name" "$include_file" || rc=$?
         rm -f "$include_file" 2>/dev/null || true
         if (( rc == 0 )); then
-            set_job_status "$(say 'UPLOAD: Prüfe Image im Archiv...' 'UPLOAD: Checking archived image...')"
+            set_job_status "$(status_text verify_image)"
             if ! verify_panzer_archive "$archive_name" "$img" "$image_stat" "${sidecars[@]}" 2>> "$LOG_FILE"; then
                 say 'Image oder Begleitdateien nicht bestätigt. Alte Archive und Upload-Status bleiben erhalten.' \
                     'Could not verify image or sidecars. Keeping previous archives and resume state.' | tee -a "$LOG_FILE"
@@ -1944,11 +2024,11 @@ worker_upload() {
         echo "$(say '┃ ✓ UPLOAD ERFOLGREICH ┃' '┃ ✓ UPLOAD SUCCESSFUL ┃')" | tee -a "$LOG_FILE"
         echo "$(say '┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛' '┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛')" | tee -a "$LOG_FILE"
         echo "" | tee -a "$LOG_FILE"
-        set_job_status "$(say '✓ UPLOAD: Abgeschlossen' '✓ UPLOAD: Finished')"
+        set_job_status "$(status_text upload_done)"
         upload_marker_clear
 
         if [[ "$PRUNE_AFTER_CREATE" == yes && "$PRUNE" == yes && ( "$is_panzer" == no || -n "$PANZER_PLAN_HASH" ) ]]; then
-            set_job_status "$(say 'UPLOAD: Prune/Compact (nachher)...' 'UPLOAD: Prune/Compact (post)...')"
+            set_job_status "$(status_text post_cleanup)"
             local cleanup_rc=0
             if [[ "$is_panzer" == yes ]]; then
                 run_panzer_cleanup "$prune_pattern" "$keep_setting" "$archive_name" 2>> "$LOG_FILE" || cleanup_rc=$?
@@ -1956,7 +2036,7 @@ worker_upload() {
                 run_retention "$prune_pattern" "$keep_setting" || cleanup_rc=$?
             fi
             if (( cleanup_rc != 0 )) && ! stop_requested; then
-                set_job_status "$(say '✓ UPLOAD: Gespeichert – FEHLER bei Bereinigung' '✓ UPLOAD: Stored – cleanup ERROR')"
+                set_job_status "$(status_text cleanup_failed)"
                 return 1
             fi
             if stop_requested; then
@@ -1964,7 +2044,7 @@ worker_upload() {
                 set_job_status "$(upload_done_cleanup_cut_status)"
                 return 0
             fi
-            set_job_status "$(say '✓ UPLOAD: Abgeschlossen' '✓ UPLOAD: Finished')"
+            set_job_status "$(status_text upload_done)"
         fi
 
         return 0
@@ -1984,7 +2064,7 @@ worker_upload() {
     echo "$(say ' Siehe Log für Details: '"$LOG_FILE" ' See log for details: '"$LOG_FILE")" | tee -a "$LOG_FILE"
     echo "" | tee -a "$LOG_FILE"
 
-    set_job_status "$(say '✗ UPLOAD: FEHLER – siehe Log' '✗ UPLOAD: ERROR – see log')"
+    set_job_status "$(status_text upload_failed)"
     return "$rc"
 }
 
@@ -2052,7 +2132,7 @@ worker_download() {
     ensure_logfile_writable
     worker_register
 
-    set_job_status "$(say 'DOWNLOAD: Wird vorbereitet...' 'DOWNLOAD: Preparing...')"
+    set_job_status "$(status_text download_preparing)"
 
     {
         echo ""
@@ -2065,7 +2145,7 @@ worker_download() {
     } | tee -a "$LOG_FILE"
 
     if ! setup_borg_env; then
-        set_job_status "$(say 'DOWNLOAD: FEHLER – Borg-Setup fehlgeschlagen' 'DOWNLOAD: ERROR – Borg setup failed')"
+        set_job_status "$(status_text download_setup_failed)"
         echo -e "${R}$(say '✗ FEHLER: Borg-Setup fehlgeschlagen' '✗ ERROR: Borg setup failed')${NC}" | tee -a "$LOG_FILE"
         return 1
     fi
@@ -2073,12 +2153,12 @@ worker_download() {
 
     mkdir -p "$dest_dir" 2>/dev/null || true
     if ! cd "$dest_dir" 2>/dev/null; then
-        set_job_status "$(say 'DOWNLOAD: FEHLER – Zielverzeichnis nicht erreichbar' 'DOWNLOAD: ERROR – destination not accessible')"
+        set_job_status "$(status_text destination_missing)"
         echo -e "${R}$(say '✗ FEHLER: Zielverzeichnis nicht erreichbar' '✗ ERROR: destination not accessible')${NC}" | tee -a "$LOG_FILE"
         return 1
     fi
 
-    set_job_status "$(say "DOWNLOAD: ${archive} läuft..." "DOWNLOAD: ${archive} running...")"
+    set_job_status "$(status_text running DOWNLOAD "$archive")"
 
     echo "$(say '┌─ Extract Archiv ────────────────────────────────────────┐' '┌─ Extract archive ───────────────────────────────────────┐')" | tee -a "$LOG_FILE"
     echo "$(say "│ Archiv: ${archive}" "│ Archive: ${archive}")" | tee -a "$LOG_FILE"
@@ -2098,12 +2178,12 @@ worker_download() {
     fi
 
     if [[ "$rc" -eq 0 ]]; then
-        set_job_status "$(say '✓ DOWNLOAD: Abgeschlossen' '✓ DOWNLOAD: Finished')"
+        set_job_status "$(status_text download_done)"
         echo -e "${G}$(say '✓ Download abgeschlossen.' '✓ Download finished.')${NC}" | tee -a "$LOG_FILE"
         return 0
     fi
 
-    set_job_status "$(say '✗ DOWNLOAD: FEHLER – siehe Log' '✗ DOWNLOAD: ERROR – see log')"
+    set_job_status "$(status_text download_failed)"
     echo -e "${R}$(say '✗ Download fehlgeschlagen – siehe Log.' '✗ Download failed – see log.')${NC}" | tee -a "$LOG_FILE"
     return "$rc"
 }
@@ -2438,9 +2518,9 @@ repair_repo() {
 
     echo ""
     echo -e "${C}$(say 'Schritt 1/2: Repository reparieren (Index, Segmente)...' 'Step 1/2: repairing repository (index, segments)...')${NC}"
-    set_conn_status "$(say 'REPARATUR: Repository läuft...' 'REPAIR: repository running...')"
+    set_conn_status "$(status_text repair_repo)"
     if ! run_borg_check "REPAIR repository" --repository-only --repair; then
-        set_conn_status "$(say 'FEHLER: Repo-Reparatur fehlgeschlagen.' 'ERROR: Repo repair failed.')"
+        set_conn_status "$(status_text repair_repo_failed)"
         echo -e "${R}$(say '✗ Repository-Reparatur fehlgeschlagen – Details oben bzw. im Log (5).' '✗ Repository repair failed – see above or the log (5).')${NC}"
         return 1
     fi
@@ -2452,9 +2532,9 @@ repair_repo() {
     local yn
     read -r -p "$(say 'Archive jetzt prüfen und reparieren? (j/n): ' 'Check and repair archives now? (y/n): ')" yn
     if [[ "$yn" =~ ^[jJyY] ]]; then
-        set_conn_status "$(say 'REPARATUR: Archive laufen...' 'REPAIR: archives running...')"
+        set_conn_status "$(status_text repair_archives)"
         if ! run_borg_check "REPAIR archives" --archives-only --repair; then
-            set_conn_status "$(say 'FEHLER: Archiv-Reparatur fehlgeschlagen.' 'ERROR: Archive repair failed.')"
+            set_conn_status "$(status_text repair_archives_failed)"
             echo -e "${R}$(say '✗ Archiv-Reparatur fehlgeschlagen – Details oben bzw. im Log (5).' '✗ Archive repair failed – see above or the log (5).')${NC}"
             return 1
         fi
@@ -2579,8 +2659,8 @@ live_progress_view() {
         echo "============================================================"
         echo "  $(say 'Live Progress – Log folgen' 'Live progress – follow log')"
         echo "  PID: $(read_pid)"
-        echo "  $(say "Job: $(get_job_status_formatted)" "Job: $(get_job_status_formatted)")"
-        echo "  $(say "Repo: $(get_conn_status_formatted)" "Repo: $(get_conn_status_formatted)")"
+        printf '  Job: %s\n' "$(get_job_status_formatted)"
+        printf '  Repo: %s\n' "$(get_conn_status_formatted)"
         if [[ -f "$LOG_FILE" ]]; then
             local last_ts now_ts age
             last_ts="$(stat -c %Y "$LOG_FILE" 2>/dev/null || echo 0)"
@@ -2846,8 +2926,7 @@ show_menu() {
     echo ""
     local job_line; job_line="$(get_job_status_formatted)"
     local conn_line; conn_line="$(get_conn_status_formatted)"
-    echo -e "  $(say 'Job:  ' 'Job:  ') ${job_line}"
-    echo -e "  $(say 'Repo: ' 'Repo: ') ${conn_line}"
+    printf '  Job:   %s\n  Repo:  %s\n' "$job_line" "$conn_line"
     echo ""
     show_next_step_hint
     if upload_unfinished; then
@@ -2886,6 +2965,8 @@ if [[ "${1:-}" == "--worker" ]]; then
     worker_mode="${1:-}"
     shift || true
 
+    # The menu selection takes precedence over the worker's freshly loaded config.
+    UI_LANG="${BORGBASE_WORKER_LANG:-${UI_LANG:-de}}"
     maybe_inhibit_reexec_worker "$worker_mode" "$@"
 
     worker_src_dir=""
@@ -2904,7 +2985,6 @@ if [[ "${1:-}" == "--worker" ]]; then
     done
 
     [[ -n "${worker_src_dir}" ]] && SRC_DIR="${worker_src_dir}"
-    [[ -z "${UI_LANG:-}" ]] && UI_LANG="de"
 
     case "$worker_mode" in
         upload)
@@ -3127,7 +3207,7 @@ while true; do
             if [[ -f "$LOG_FILE" ]]; then
                 less +G "$LOG_FILE"
             else
-                echo "No log file found."
+                say 'Keine Log-Datei gefunden.' 'No log file found.'
                 pause
             fi
             ;;
