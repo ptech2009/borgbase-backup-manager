@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BorgBase Backup Manager v1.8.26
+# BorgBase Backup Manager v1.8.27
 #
 # Features / Fixes:
 # - SECURITY FIX: Uses BORG_PASSCOMMAND to prevent environment leak
@@ -50,7 +50,7 @@ fi
 
 # -------------------- UI constants --------------------
 APP_NAME="BorgBase Backup Manager"
-APP_VERSION="v1.8.26"
+APP_VERSION="v1.8.27"
 
 strip_ansi() { sed -r 's/\x1B\[[0-9;]*[mK]//g'; }
 
@@ -2628,6 +2628,154 @@ live_progress_view() {
 }
 
 # -------------------- Menu --------------------
+# GitHub release notice and signed updates (interactive menu only).
+RELEASES_URL="https://github.com/ptech2009/borgbase-backup-manager/releases"
+RELEASE_ASSET="borgbase_manager.sh"
+RELEASE_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILQyM7YCGoBidE3VYDhXJf0hgLd3enyvhlT6BufeORyJ"
+UPDATE_TAG=""
+UPDATE_PENDING=no
+UPDATE_PATH=""
+UPDATE_FILE_ID=""
+
+github_latest_tag() {
+    local target tag
+    target="$(curl -q --silent --fail --head --proto '=https' --connect-timeout 2 --max-time 3 \
+        --output /dev/null --write-out '%{redirect_url}' "$RELEASES_URL/latest")" || return 1
+    [[ "$target" == "$RELEASES_URL/tag/"* ]] || return 1
+    tag="${target#"$RELEASES_URL/tag/"}"
+    [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || return 1
+    printf '%s\n' "$tag"
+}
+
+newer_release() {
+    local newest
+    newest="$(printf '%s\n' "$1" "$2" | LC_ALL=C sort -V | tail -n 1)" || return 1
+    [[ "$1" == "$newest" && "$1" != "$2" ]]
+}
+
+update_file_id() { stat -c '%d:%i:%s:%y:%z' -- "$UPDATE_PATH"; }
+
+start_update_check() {
+    [[ -t 0 && -t 1 ]] || return 0
+    UPDATE_PATH="$(readlink -f -- "$0")" || return 0
+    UPDATE_FILE_ID="$(update_file_id 2>/dev/null)" || return 0
+    [[ "${CHECK_UPDATES:-yes}" == yes ]] || return 0
+    command -v curl >/dev/null 2>&1 || return 0
+    exec 9< <(github_latest_tag </dev/null 2>/dev/null || true)
+    UPDATE_PENDING=yes
+}
+
+# Poll the result pipe without consuming a partial menu choice. If input is
+# ready first, handle it and collect the result on the next visit.
+read_menu_choice() {
+    local prompt="$1" tag="" prompted=no
+    while [[ "$UPDATE_PENDING" == yes ]]; do
+        if IFS= read -r -u 9 -t 0.05 tag; then
+            if newer_release "$tag" "$APP_VERSION"; then UPDATE_TAG="$tag"; fi
+        elif (( $? > 128 )); then
+            if [[ "$prompted" == no ]]; then printf '%s' "$prompt" >&2; prompted=yes; fi
+            if read -r -t 0; then break; fi
+            continue
+        fi
+        exec 9<&-
+        UPDATE_PENDING=no
+    done
+    if [[ -n "$UPDATE_TAG" ]]; then
+        if [[ "$prompted" == yes ]]; then printf '\n'; prompted=no; fi
+        printf '%s%s %s  (U)%s\n  %s/tag/%s\n' "$Y" "$(say 'GitHub-Update verfügbar' 'GitHub update available')" \
+            "$UPDATE_TAG" "$NC" "$RELEASES_URL" "$UPDATE_TAG"
+    fi
+    if [[ "$prompted" == yes ]]; then prompt=""; fi
+    read -r -p "$prompt" choice
+}
+
+update_busy() { is_running; }
+
+# Only replace the same regular file that was selected when the menu opened.
+update_target_unchanged() {
+    [[ -n "$UPDATE_FILE_ID" && -f "$UPDATE_PATH" && ! -L "$UPDATE_PATH" &&
+       "$(update_file_id)" == "$UPDATE_FILE_ID" ]]
+}
+
+install_signed_update() (
+    local tag="$1" dir stage backup asset url
+    umask 077
+    dir="${UPDATE_PATH%/*}"
+    stage="$(mktemp -d -- "$dir/.script-update.XXXXXXXX")" || return 1
+    cd -P -- "$stage" || return 1
+    trap 'rm -f -- candidate signature signers previous; rmdir -- "$stage" 2>/dev/null || true' EXIT
+    url="$RELEASES_URL/download/$tag/$RELEASE_ASSET"
+    for asset in candidate signature; do
+        if [[ "$asset" == signature ]]; then url+=".sig"; fi
+        curl -q --fail --silent --show-error --location --max-redirs 4 --proto '=https' \
+            --connect-timeout 5 --max-time 45 --max-filesize 2097152 --output "$asset" "$url" || return 1
+    done
+    # The embedded public key signs the exact bytes in a project- and
+    # version-specific namespace. Never run or source downloaded shell code.
+    printf 'release %s\n' "$RELEASE_KEY" > signers || return 1
+    if ! ssh-keygen -Y verify -f signers -I release -n "$RELEASES_URL/tag/$tag" \
+            -s signature < candidate >/dev/null 2>&1; then
+        say 'Signaturprüfung fehlgeschlagen.' 'Signature verification failed.'
+        return 1
+    fi
+    [[ "$(grep -m1 '^APP_VERSION=' candidate)" == "APP_VERSION=\"$tag\"" ]] || return 1
+    env -i PATH=/usr/bin:/bin bash -n -- candidate || return 1
+
+    # Serialize installers and recheck the job and file after the downloads.
+    exec 8<"$UPDATE_PATH" || return 1
+    flock -xn 8 || return 1
+    if update_busy || ! update_target_unchanged; then return 1; fi
+    cp -p -- "$UPDATE_PATH" previous || return 1
+    cmp -s -- previous "$UPDATE_PATH" || return 1
+    cp --attributes-only --preserve=mode,ownership -- "$UPDATE_PATH" candidate || return 1
+    backup="$UPDATE_PATH.bak-$APP_VERSION-$(date +%Y%m%d-%H%M%S)"
+    ln -T -- previous "$backup" || return 1
+    printf '%s  %s\n' "$(say 'Sicherungskopie' 'Backup copy')" "$backup"
+    if update_busy || ! update_target_unchanged; then return 1; fi
+    mv -T -- candidate "$UPDATE_PATH" || return 1
+)
+
+# A successful installation closes the old menu. All other outcomes keep it open.
+menu_update() {
+    local tag answer cmd
+    if [[ ! -t 0 || ! -t 1 ]] || ! update_target_unchanged; then
+        say 'Bitte das Skript im Terminal neu starten.' 'Restart the script in a terminal.'
+        return 1
+    fi
+    if update_busy; then
+        say 'Ein Vorgang läuft. Bitte erst danach aktualisieren.' 'A job is running. Please update when it finishes.'
+        return 1
+    fi
+    if [[ "$UPDATE_PENDING" == yes ]]; then exec 9<&-; UPDATE_PENDING=no; fi
+    if ! tag="$(github_latest_tag 2>/dev/null)"; then
+        say 'Update-Prüfung fehlgeschlagen. Bitte curl und GitHub-Verbindung prüfen.' \
+            'Update check failed. Check curl and connectivity to GitHub.'
+        return 1
+    fi
+    printf '%s  %s   GitHub  %s\n' "$(say 'Installiert' 'Installed')" "$APP_VERSION" "$tag"
+    UPDATE_TAG=""
+    if ! newer_release "$tag" "$APP_VERSION"; then
+        say 'Kein neueres Release verfügbar.' 'No newer release available.'
+        return 1
+    fi
+    UPDATE_TAG="$tag"
+    for cmd in ssh-keygen flock; do
+        command -v "$cmd" >/dev/null 2>&1 || { say "Benötigt wird $cmd." "$cmd is required."; return 1; }
+    done
+    printf '%s/tag/%s\n%s\n' "$RELEASES_URL" "$tag" "$UPDATE_PATH"
+    say 'Nach der Signaturprüfung wird die bisherige Datei als .bak-Kopie gesichert.' \
+        'After signature verification the current file will be saved as a .bak copy.'
+    read -r -p "$(say 'Update installieren? [j/N] ' 'Install update? [y/N] ')" answer || return 1
+    if [[ ! "$answer" =~ ^[jJyY]$ ]]; then return 1; fi
+    if ! install_signed_update "$tag"; then
+        say 'Update abgebrochen. Die Skriptdatei wurde nicht ersetzt.' 'Update stopped. The script file was not replaced.'
+        return 1
+    fi
+    say "$tag installiert. Bitte das Skript neu starten." "$tag installed. Please restart the script."
+    return 0
+}
+# End of signed updates
+
 # Plain-language "what now?" box under the status lines, so nobody has to
 # interpret a status after a reboot, crash or failed upload.
 show_next_step_hint() {
@@ -2693,7 +2841,7 @@ show_next_step_hint() {
 show_menu() {
     clear 2>/dev/null || true
     echo -e "${B}${BOLD}============================================================${NC}"
-    echo -e "${B}${BOLD}  ${APP_NAME} ${APP_VERSION}${NC}"
+    echo -e "${B}${BOLD}  ${APP_NAME}${NC}"
     echo -e "${B}${BOLD}============================================================${NC}"
     echo ""
     local job_line; job_line="$(get_job_status_formatted)"
@@ -2719,11 +2867,13 @@ show_menu() {
     echo -e "${C}11) $(say 'Repo-Lock brechen (borg break-lock)' 'Break repo lock (borg break-lock)')${NC}"
     echo -e "${C}12) $(say 'Repo prüfen & reparieren (borg check --repair)' 'Check & repair repo (borg check --repair)')${NC}"
     echo -e "${C}d)  $(say 'Laufzeit/Übertragung diagnostizieren' 'Diagnose runtime/transfer')${NC}"
+    echo -e "${C}U)  $(say 'Update prüfen und installieren' 'Check for and install updates')${NC}"
     if is_running; then
         echo -e "${Y}s)  $(say 'Laufenden Job stoppen' 'Stop running job')${NC}"
     fi
     echo -e "${C}q)  $(say 'Beenden' 'Quit')${NC}"
     echo ""
+    printf '%s%s %s%s\n' "$BOLD" "$(say 'Skriptversion' 'Script version')" "$APP_VERSION" "$NC"
 }
 
 # -------------------- Main --------------------
@@ -2841,6 +2991,7 @@ if [[ $# -gt 0 ]]; then
 fi
 
 # Initial language prompt if interactive
+start_update_check
 if [[ -t 0 ]]; then
     echo "Select Language / Sprache wählen:"
     echo "1) Deutsch (Standard)"
@@ -2855,7 +3006,7 @@ fi
 
 while true; do
     show_menu
-    read -r -p "$(say 'Ihre Wahl: ' 'Your choice: ')" choice
+    read_menu_choice "$(say 'Ihre Wahl: ' 'Your choice: ')" || exit 0
     
     case "$choice" in
         1)
@@ -3048,6 +3199,10 @@ while true; do
             ;;
         d|D)
             diagnose_job
+            pause
+            ;;
+        u|U)
+            if menu_update; then exit 0; fi
             pause
             ;;
         s|S)

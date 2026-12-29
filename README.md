@@ -2,7 +2,7 @@
 
 A secure, production-ready backup management tool for uploading and downloading Panzerbackup artifacts to/from BorgBase repositories using BorgBackup.
 
-[![Version](https://img.shields.io/badge/version-1.8.26-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.8.27-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Bash](https://img.shields.io/badge/Bash-4.0%2B-green.svg)](https://www.gnu.org/software/bash/)
 [![BorgBackup](https://img.shields.io/badge/BorgBackup-1.2%2B-blue.svg)](https://www.borgbackup.org/)
@@ -52,7 +52,7 @@ A secure, production-ready backup management tool for uploading and downloading 
 
 ```bash
 # Clone the repository
-git clone https://github.com/yourusername/borgbase-backup-manager.git
+git clone https://github.com/ptech2009/borgbase-backup-manager.git
 cd borgbase-backup-manager
 
 # Make the script executable
@@ -150,7 +150,18 @@ Run the script without arguments to access the interactive menu:
 12. **Check & Repair Repository** - `borg check --repair` after damage (asks for confirmation)
 S. **Stop Running Job** - Only shown while a job runs; also `s` in the live view
 D. **Diagnose Runtime/Transfer** - Show recent progress and sample the job's SSH transfer rate
+U. **Check for and install updates** - Show the installed and latest release versions, then ask before downloading an update
 Q. **Quit**
+
+### Signed updates
+
+Start with a trusted copy of **v1.8.27** or newer. Older versions require one manual upgrade. The main menu displays the script version above the prompt. On interactive startup, it checks [GitHub Releases](https://github.com/ptech2009/borgbase-backup-manager/releases/latest) in the background using a public HTTPS request. Use `CHECK_UPDATES=no` to skip this check. Command-line jobs and workers never run it.
+
+Press **U** to check manually. Review the version, release link and installation path. Press Enter to cancel or **y** to confirm. The updater needs `curl`, OpenSSH `ssh-keygen` with `-Y verify`, `flock`, and write access to the script directory. It checks the signature of `borgbase_manager.sh` against the embedded public key for this project and tag. It also checks the version and Bash syntax. An active transfer, a changed target or a failed check prevents replacement.
+
+The updater saves a copy named `<script>.bak-<version>-<timestamp>` next to the script and replaces the file atomically, retaining its local name, owner and permissions. Restart the manager to use the new version. To revert, exit the manager and copy the saved file back over the script. Keep custom code changes separately.
+
+Maintainers sign the final script locally with `RELEASE_SIGNING_KEY=/path/to/private-key bash tools/sign-release.sh --sign`. Commit the script and its public `.sig` together. The release workflow checks both against the tag and publishes them. Keep the private key outside the repository and back it up securely.
 
 ### Upload Workflow
 
