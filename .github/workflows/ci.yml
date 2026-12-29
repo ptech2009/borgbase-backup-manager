@@ -52,3 +52,6 @@ jobs:
 
       - name: Retry, progress and diagnostics regression tests
         run: bash tests/retry_and_diagnostics.sh
+
+      - name: Signed update and rollback safeguards
+        run: bash tests/signed-update.sh

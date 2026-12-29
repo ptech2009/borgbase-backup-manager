@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here.
 
+## v1.8.27 - 2026-12-29
+
+- See the script version directly above the main menu prompt and a link when a newer stable GitHub release is available.
+- Choose **U** to check manually. Installation requires confirmation, a valid OpenSSH signature for the project and version, and a successful syntax check. The previous script is saved alongside the new one. Restart the manager after installation.
+- The automatic check only runs in the interactive menu. Set `CHECK_UPDATES=no` to disable it. Active transfers block installation.
+- Download `borgbase_manager.sh` and `borgbase_manager.sh.sig` from the release. Earlier versions need a one-time manual upgrade to enable **U**.
+
 ## v1.8.26 - 2026-12-29
 
 - Protect the previous Panzerbackup when a USB drive disconnects or an upload fails. Image uploads never delete archives before creation, even with `PRUNE_BEFORE_CREATE=yes`.
