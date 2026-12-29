@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here.
 
+## v1.8.28 - 2026-12-29
+
+- The Job and Repo lines now follow your German or English selection in the menu and live view, including during transfers started in another language. Existing status files work without clearing them.
+- New background jobs use the selected language even when the saved setting differs. The command-line status and diagnostics use the configured language.
+- Added terminal tests for switching languages during an upload, including retry counts, elapsed time and interrupted jobs.
+
 ## v1.8.27 - 2026-12-29
 
 - See the script version directly above the main menu prompt and a link when a newer stable GitHub release is available.
