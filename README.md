@@ -2,7 +2,7 @@
 
 A secure, production-ready backup management tool for uploading and downloading Panzerbackup artifacts to/from BorgBase repositories using BorgBackup.
 
-[![Version](https://img.shields.io/badge/version-1.8.25-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.8.26-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Bash](https://img.shields.io/badge/Bash-4.0%2B-green.svg)](https://www.gnu.org/software/bash/)
 [![BorgBackup](https://img.shields.io/badge/BorgBackup-1.2%2B-blue.svg)](https://www.borgbackup.org/)
@@ -20,10 +20,10 @@ A secure, production-ready backup management tool for uploading and downloading 
 - **⚠️ Intelligent Lock Handling**: Repository locks treated as warnings (OK if own job running)
 
 ### Space Optimization & Smart Cleanup
-- Optional cleanup before creation and after successful uploads
+- Panzerbackup cleanup only after the new image passes the archive checks
 - **🎯 Smart Prune Policies**: Different retention rules for Panzerbackup (keep 1) vs. Data backups (keep 14)
-- Separate deletion previews for both cleanup phases
-- **🗑️ Manual Cleanup Option**: Select and delete specific archives immediately
+- Panzerbackup previews include matching checkpoints and let you upload while keeping all existing archives
+- Data directory backups still support pre-upload pruning and manual selection
 - **⚙️ Unattended Prune**: Automatic cleanup in non-interactive mode
 - **🧹 Compact Operation**: Automatic repository compaction after pruning
 
@@ -97,7 +97,8 @@ After wizard completion, config is stored in:
 └── sshkey_passphrase           # Optional SSH key passphrase (chmod 600)
 
 ~/.local/state/borgbase-backup-manager/
-└── borgbase-manager.log        # Operation log
+├── borgbase-manager.log        # Operation log
+└── upload-in-progress          # Unfinished upload and selected image
 
 ~/.cache/borgbase-backup-manager/  (or /run/user/<uid>/)
 ├── borgbase-job-status         # Current job status
@@ -156,9 +157,8 @@ Q. **Quit**
 When you select **Upload** from the menu:
 
 1. Select the source and choose whether to resume an interrupted upload.
-2. Review the archives listed for deletion before and after the upload. The preview reflects the current repository contents. Concurrent changes may affect the final selection.
-3. Confirm planned deletions and the upload. Declining a planned deletion cancels this upload.
-4. Follow the background job in the live progress view. A failed cleanup is reported separately.
+2. For Panzerbackup, review the optional cleanup list. Press **Enter** to keep every existing archive for this run. Type **YES** or **JA** to authorize cleanup after the upload and checks. The manager skips cleanup if the deletion list changes. For ordinary data directories, declining a planned deletion still cancels the upload.
+3. Confirm the upload separately. Follow the background job with **9**. A failed cleanup is reported separately.
 
 The menu shows a **What now?** box under the status lines whenever there is something to do or to know, for example after a reboot during an upload.
 
@@ -179,7 +179,9 @@ PANZERBACKUP_ARCHIVE_NAME="panzerbackup-{hostname}-{date}"
 
 Each series uses its own retention count. The filter matches the selected image’s host and the configured template with a `YYYY-MM-DD-HHMMSS` timestamp. Other archive names, including older formats, may need manual review.
 
-With `KEEP_LAST_PANZERBACKUP=1` and one existing archive, the default policy deletes that archive after the next successful upload. Set `PRUNE=no` to disable both automatic cleanup phases. Each enabled prune is followed by compact.
+Panzerbackup keeps all archives and checkpoints until Borg exits successfully and the new archive lists the selected image and any included checksum and partition table as healthy regular files of the expected names and sizes. The local image must still have its original size and modification time. These checks use archive metadata. They do not read back the image or recalculate its checksum.
+
+With `KEEP_LAST_PANZERBACKUP=1`, approved cleanup keeps the new image and removes older entries in the same series. At higher retention counts, checkpoints and archives lacking a healthy, nonempty image do not fill a backup slot. The interactive worker compares archive names and IDs against the preview before deleting the listed archives. The unattended `upload` command follows the configured post-upload policy automatically. Set `PRUNE=no` to disable automatic cleanup.
 
 ### Advanced Configuration
 
@@ -188,8 +190,8 @@ Use `~/.config/borgbase-backup-manager/borgbase-manager.env` (or the equivalent 
 ```bash
 # Space optimization
 PRUNE=yes                        # Enable automatic cleanup
-PRUNE_BEFORE_CREATE=yes          # Prune before upload
-PRUNE_AFTER_CREATE=yes           # Prune after successful upload
+PRUNE_BEFORE_CREATE=yes          # Data directories only
+PRUNE_AFTER_CREATE=yes           # Required for Panzerbackup cleanup
 BORG_CHECKPOINT_INTERVAL=300     # Checkpoint interval in seconds
 
 # Connection settings
@@ -272,15 +274,15 @@ WORKER END: upload @ 2024-01-15 10:45:30
 
 ## 🔧 Troubleshooting
 
-### PC Rebooted or Shut Down During an Upload
-Nothing is lost, and you do not have to start from zero. Borg saves a checkpoint in the repository every 5 minutes (`BORG_CHECKPOINT_INTERVAL=300`).
+### Interrupted upload or disconnected backup drive
+The manager requests a Borg checkpoint every 5 minutes (`BORG_CHECKPOINT_INTERVAL=300`). A read failure can also leave an ordinary archive name containing only hidden file parts. Keep these entries until the upload succeeds.
 
-1. Start the script again. The **What now?** box tells you what happened.
-2. If it says **"The last upload did not finish"**, choose **1** (now labeled **Resume interrupted upload**). The script uploads the same file again. Borg reads it locally in full (this takes a while for large images), but only transfers what is not in the repository yet.
-3. If it says the file is not reachable, connect and mount the backup disk first, then choose **1**.
-4. If a newer Panzerbackup image appeared in the meantime, the script asks whether to resume the old upload (faster) or upload the newer file (starts over).
+1. Reconnect and mount the backup disk at the same path. Restart the manager as the same user. If you previously used `sudo`, use it again to access the same upload marker.
+2. Select **1** to resume. The manager accepts markers from older versions. New markers also record image size and modification time. A missing or changed image blocks the resume until you check the source.
+3. If a newer image is available in the directory, choose which image to upload. Unattended uploads resume the recorded image.
+4. At the cleanup prompt, press **Enter** to keep all existing archives. Confirm the upload with **y**. [Borg rereads the image from the beginning](https://borgbackup.readthedocs.io/en/stable/faq.html#if-a-backup-stops-mid-way-does-the-already-backed-up-data-stay-there) and reuses chunks already stored in the repository. Data since the last checkpoint may need to be sent again.
 
-If the box says **"Your backup is completely stored"**, the upload had already finished, and the reboot only interrupted the cleanup afterwards (pruning old archives, compacting). There is nothing to do: the next upload redoes the cleanup.
+If the box says **"Your backup is completely stored"**, the upload finished and only cleanup was interrupted. The next approved cleanup can remove leftover archives.
 
 Do not want to resume? Choose **7** to remove the hint.
 
@@ -340,9 +342,9 @@ Network resets, timeouts, unreachable networks and DNS failures now trigger the 
 With `stdbuf` installed, new progress lines reach the log immediately. The live viewer also handles older logs containing carriage-return progress without displaying hours of old updates at once.
 
 ### Space Issues
-- Enable `PRUNE_BEFORE_CREATE=yes` to free space before uploads
+- Allow space for both the previous Panzerbackup and the new upload. If the quota is too small, increase it before retrying.
+- For ordinary data directories, `PRUNE_BEFORE_CREATE=yes` can free space before uploads.
 - Reduce `KEEP_LAST` and `KEEP_LAST_PANZERBACKUP` retention values
-- Use manual cleanup: Select specific archives in prune preview
 
 ### Debug Mode
 Enable detailed logging:

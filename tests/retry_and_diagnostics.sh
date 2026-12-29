@@ -168,12 +168,11 @@ fi
 prune_case_rc="$(
     set -eE
     trap 'echo "ERR trap: $BASH_COMMAND" >&2; exit 99' ERR
-    is_panzerbackup_source() { return 0; }
+    is_panzerbackup_source() { return 1; }
     borg_list_cmd() { echo list; }
     borg_with_ssh() { printf '%s\n' panzerbackup-test-2026-12-11 panzerbackup-test-2026-12-20; }
-    KEEP_LAST_PANZERBACKUP=1
     prune_rc=0
-    show_prune_preview "$test_dir/source" > /dev/null || prune_rc=$?
+    KEEP_LAST=1 show_prune_preview "$test_dir/source" > /dev/null || prune_rc=$?
     echo "$prune_rc"
 )" || fail 'prune preview with pending deletions ended the shell'
 assert_eq "$prune_case_rc" 2 'prune preview rc with pending deletions'
@@ -234,6 +233,95 @@ echo 'PASS: missing image stops the upload before anything is deleted'
     [[ ! -e unexpected ]] || fail 'executed configuration'
 )
 echo 'PASS configuration is data, working-directory .env ignored'
+(
+    # A USB disconnect must never redirect a resume to another disk or
+    # turn a checkpoint / partial image into the only remaining backup.
+    SRC_DIR="$test_dir/Panzerbackup"
+    mkdir -p "$SRC_DIR"
+    img="$SRC_DIR/panzer_test_2026-01-03_12-00-00.img.zst.gpg"
+    printf 'image' > "$img"
+    echo checksum > "$img.sha256"
+    echo table > "${img%.img.zst.gpg}.sfdisk"
+    name="${img##*/}"
+    prior=panzerbackup-test-2026-01-01-120000
+    partial=panzerbackup-test-2026-01-03-120000
+    checkpoint=panzerbackup-test-2026-01-02-120000.checkpoint.1
+    LOG_FILE="$test_dir/usb.log"
+    REPO="$test_dir/usb-repo"
+    setup_borg_env() { :; }
+    worker_register() { :; }
+    start_lock_watchdog() { :; }
+    PANZER_PLAN_HASH=auto
+    KEEP_LAST_PANZERBACKUP=1
+    printf 'started=123\nsrc_dir=%s\nimage=%s\narchive=%s\n' "$SRC_DIR" "$img" "$partial" > "$UPLOAD_MARKER_FILE"
+    mv "$img" "$img.missing"
+    echo other > "$SRC_DIR/panzer_other.pzb"
+    show_upload_selection <<< y >/dev/null 2>&1 && fail 'resumed with a different disk/image'
+    worker_upload "$SRC_DIR" >/dev/null && fail 'missing image accepted'
+    assert_eq "$(upload_marker_image)" "$img" 'missing disk kept the original marker'
+    mv "$img.missing" "$img"
+    borg() {
+        echo "$1" >> "$test_dir/usb.calls"
+        case "$1" in
+            create)
+                cat > "$test_dir/usb.files"
+                if [[ "$scenario" == unplug ]]; then
+                    echo 'Input/output error' >&2
+                    return 1
+                fi
+                ;;
+            list)
+                if [[ "$*" == *--consider-checkpoints* ]]; then
+                    printf '%064d %s\n' 1 "$prior" 2 "$checkpoint" 3 "$partial" 4 "$prior.extra"
+                    if [[ "$scenario" == changed_plan ]]; then
+                        printf '%064d %s\n' 5 panzerbackup-test-2026-01-04-120000 6 "$new_archive"
+                    fi
+                    return 0
+                fi
+                case "$scenario" in
+                    empty) return 0 ;;
+                    parts) echo "- healthy 5 $name.borg_part_1" ;;
+                    short) echo "- healthy 4 $name" ;;
+                    broken) echo "- broken 5 $name" ;;
+                    wrong) echo "- healthy 5 other.img.zst.gpg" ;;
+                    missing_sidecar) echo "- healthy 5 $name" ;;
+                    list_error) return 2 ;;
+                    *) printf '%s\n' "- healthy 5 $name" "- healthy 9 $name.sha256" "- healthy 6 ${name%.img.zst.gpg}.sfdisk" ;;
+                esac
+                ;;
+            *) return 2 ;;
+        esac
+    }
+    for scenario in unplug empty parts short broken wrong missing_sidecar list_error; do
+        : > "$test_dir/usb.calls"
+        UPLOAD_IMAGE=""
+        worker_upload "$SRC_DIR" >/dev/null && fail "accepted $scenario"
+        assert_eq "$(upload_marker_image)" "$img" "lost marker on $scenario"
+        assert_eq "$(head -1 "$test_dir/usb.files")" "$name" 'resume selected the wrong file'
+        grep -Eq '^(prune|delete|compact)$' "$test_dir/usb.calls" && fail "cleaned up after $scenario"
+    done
+    printf 'altered' >> "$img"
+    check_panzer_source "$img" >/dev/null 2>&1 && fail 'changed local image accepted'
+    printf 'image' > "$img"
+    upload_marker_write "$SRC_DIR" "$img" "$partial"
+    scenario=parts
+    prune_rc=0
+    show_prune_preview "$SRC_DIR" "$img" > "$test_dir/usb.preview" || prune_rc=$?
+    assert_eq "$prune_rc" 2 'panzer preview rc'
+    for match in 'Delete before upload: 0' "$prior" "$checkpoint" "$partial (interrupted attempt)"; do
+        grep -Fq "$match" "$test_dir/usb.preview" || fail "missing preview text $match"
+    done
+    grep -Fq "$prior.extra" "$test_dir/usb.preview" && fail 'suffix matched by mistake'
+    scenario=changed_plan
+    new_archive=panzerbackup-test-2026-01-05-120000
+    run_panzer_cleanup "$(archive_pattern "$SRC_DIR" "$img")" 1 "$new_archive" >/dev/null && fail 'changed plan accepted'
+    scenario=success
+    PANZER_PLAN_HASH=""
+    worker_upload "$SRC_DIR" >/dev/null || fail 'upload without deletion approval'
+    [[ ! -e "$UPLOAD_MARKER_FILE" ]] || fail 'verified archive still marked unfinished'
+    grep -Eq '^(prune|delete|compact)$' "$test_dir/usb.calls" && fail 'deleted without approval or after a change'
+    echo 'PASS USB disconnect, missing disk, resume, image verification, checkpoints and optional cleanup'
+)
 if command -v borg >/dev/null 2>&1; then
     REPO="$test_dir/retention"
     borg init --encryption=none "$REPO"
@@ -248,8 +336,19 @@ if command -v borg >/dev/null 2>&1; then
     start_lock_watchdog() { :; }
     prior=panzerbackup-web-2026-01-01-000000
     neighbor=panzerbackup-web-dev-2026-01-01-000000
+    partial=panzerbackup-web-2026-01-02-000000
+    checkpoint=panzerbackup-web-2026-01-03-000000.checkpoint
     borg create "$REPO::$prior" "$UPLOAD_IMAGE"
     borg create "$REPO::$neighbor" "$UPLOAD_IMAGE"
+    borg create "$REPO::$partial" "$test_dir/source/file"
+    borg create "$REPO::$checkpoint" "$test_dir/source/file"
+    KEEP_LAST_PANZERBACKUP=2
+    prune_rc=0
+    show_prune_preview "$SRC_DIR" "$UPLOAD_IMAGE" > "$test_dir/preview" || prune_rc=$?
+    assert_eq "$prune_rc" 2 'post cleanup with partial archive'
+    grep -Fq "$prior" "$test_dir/preview" && fail 'partial archive displaced complete backup'
+    grep -Fq "$partial" "$test_dir/preview" || fail 'partial archive missing from preview'
+    grep -Fq "$checkpoint" "$test_dir/preview" || fail 'checkpoint missing from preview'
     KEEP_LAST_PANZERBACKUP=1
     prune_rc=0
     show_prune_preview "$SRC_DIR" "$UPLOAD_IMAGE" > "$test_dir/preview" || prune_rc=$?
@@ -257,7 +356,7 @@ if command -v borg >/dev/null 2>&1; then
     grep -Fq "$prior" "$test_dir/preview" || fail 'old archive missing from preview'
     grep -Fq "$neighbor" "$test_dir/preview" && fail 'other host in preview'
     worker_upload "$SRC_DIR" > /dev/null || fail 'resumed upload'
-    left="$(borg list --short "$REPO")"
+    left="$(borg list --consider-checkpoints --short "$REPO")"
     [[ "$left" != *"$prior"* && "$left" == *"$neighbor"* ]] || fail 'host isolation'
     assert_eq "$(grep -cE '^panzerbackup-web-[0-9]' <<< "$left")" 1 'correct resumed host'
     echo 'PASS post-prune preview, selected image and overlapping host names'

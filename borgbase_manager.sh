@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# BorgBase Backup Manager v1.8.25
+# BorgBase Backup Manager v1.8.26
 #
 # Features / Fixes:
 # - SECURITY FIX: Uses BORG_PASSCOMMAND to prevent environment leak
-# - SPACE OPTIMIZATION: Runs Prune/Compact BEFORE Create to free up space first.
+# - PANZERBACKUP: Never clean up before a verified image upload.
 # - SMART PRUNE: Different retention policies for Panzerbackup vs. Data backups
 # - INTERACTIVE CLEANUP: Manual selection with immediate deletion
 # - AUTO-DETECT: Automatically finds newest mounted Panzerbackup
@@ -50,7 +50,7 @@ fi
 
 # -------------------- UI constants --------------------
 APP_NAME="BorgBase Backup Manager"
-APP_VERSION="v1.8.25"
+APP_VERSION="v1.8.26"
 
 strip_ansi() { sed -r 's/\x1B\[[0-9;]*[mK]//g'; }
 
@@ -109,6 +109,9 @@ STOP_REQUEST_FILE="${RUNTIME_DIR}/borgbase-stop-request"
 # an unfinished upload must still be known afterwards.
 UPLOAD_MARKER_FILE="${DEFAULT_STATE_DIR}/upload-in-progress"
 UPLOAD_IMAGE=""
+# Interactive workers may only clean up the exact Panzerbackup plan confirmed
+# in the menu. The foreground upload command uses its configured policy.
+PANZER_PLAN_HASH=""
 
 # -------------------- Defaults --------------------
 UI_LANG="${UI_LANG:-}"
@@ -144,7 +147,7 @@ INHIBIT_WHY="${INHIBIT_WHY:-BorgBase Backup Manager}"
 
 BORG_CHECKPOINT_INTERVAL="${BORG_CHECKPOINT_INTERVAL:-300}"   # seconds (helps survive interruptions)
 PRUNE_AFTER_CREATE="${PRUNE_AFTER_CREATE:-yes}"
-PRUNE_BEFORE_CREATE="${PRUNE_BEFORE_CREATE:-yes}"             # unattended cleanup before create
+PRUNE_BEFORE_CREATE="${PRUNE_BEFORE_CREATE:-yes}"             # data directories only
 AUTO_RETRY_ON_SSH_DISCONNECT="${AUTO_RETRY_ON_SSH_DISCONNECT:-yes}"  # auto-retry on Broken Pipe
 UPLOAD_MAX_RETRIES="${UPLOAD_MAX_RETRIES:-5}"                 # max retry attempts on SSH disconnect
 UPLOAD_RETRY_DELAY="${UPLOAD_RETRY_DELAY:-30}"                # seconds to wait before each retry
@@ -305,20 +308,43 @@ reconcile_job_status() {
 }
 
 # -------------------- Unfinished upload marker --------------------
-# Written when borg create starts, removed once it succeeded. If it exists
-# while no worker runs, the last upload did not finish (reboot, crash, error).
+# Written when borg create starts, removed after successful verification.
 upload_marker_write() {
-    atomic_write "$UPLOAD_MARKER_FILE" "$(printf 'started=%s\nsrc_dir=%s\nimage=%s\narchive=%s' \
-        "$(date +%s)" "$1" "$2" "$3")"
+    atomic_write "$UPLOAD_MARKER_FILE" "$(printf 'started=%s\nsrc_dir=%s\nimage=%s\narchive=%s\nimage_stat=%s' \
+        "$(date +%s)" "$1" "$2" "$3" "${4:-}")"
 }
 upload_marker_get() { sed -n "s/^$1=//p" "$UPLOAD_MARKER_FILE" 2>/dev/null | head -n1; }
 upload_marker_clear() { rm -f "$UPLOAD_MARKER_FILE" 2>/dev/null || true; }
 upload_unfinished() { [[ -f "$UPLOAD_MARKER_FILE" ]] && ! is_running; }
 
-# Image of the unfinished upload, if it is still there to be resumed.
+# Preserve the intended image even if the backup disk is temporarily missing.
 upload_marker_image() {
-    local img; img="$(upload_marker_get image)"
-    [[ -n "$img" && -f "$img" ]] && echo "$img"
+    upload_marker_get image || true
+}
+
+panzer_image_stat() {
+    local img="$1"
+    [[ -f "$img" && ! -L "$img" && -s "$img" && -r "$img" && "$img" != *$'\n'* ]] || return 1
+    TZ=UTC stat -c '%s:%y' -- "$img"
+}
+
+check_panzer_source() {
+    local img="$1" previous current
+    if ! current="$(panzer_image_stat "$img")"; then
+        say "Image fehlt, ist leer oder nicht lesbar. Backup-Platte prüfen: $img" \
+            "Image missing, empty or unreadable. Check the backup drive: $img" >&2
+        return 1
+    fi
+    if [[ "$img" == "$(upload_marker_image)" ]]; then
+        # Markers from v1.8.25 and earlier only have a path.
+        previous="$(upload_marker_get image_stat || true)"
+        if [[ -n "$previous" && "$previous" != "$current" ]]; then
+            say 'Das Image hat sich seit dem Abbruch geändert. Datei prüfen oder mit 7 den alten Status löschen.' \
+                'The image changed since the interruption. Check it or clear the previous status with 7.' >&2
+            return 1
+        fi
+    fi
+    printf '%s\n' "$current"
 }
 
 get_job_status() {
@@ -1347,7 +1373,7 @@ archive_pattern() {
     local src="$1" img="${2:-}" name token='BORGDATEPLACEHOLDER'
     local d='[0-9]' stamp
     stamp="$d$d$d$d-$d$d-$d$d-$d$d$d$d$d$d"
-    if is_panzerbackup_source "$src"; then
+    if [[ -n "$img" ]] || is_panzerbackup_source "$src"; then
         name="$(build_panzer_archive_name "$src" "$img" "$token")" || return 1
     else
         name="$(build_data_archive_name "$token")" || return 1
@@ -1360,6 +1386,104 @@ run_retention() {
     local pattern="$1" keep="$2"
     "${BORG_NICE[@]}" borg prune --lock-wait "$BORG_LOCK_WAIT" --list \
         --glob-archives "$pattern" --keep-last "$keep" "$REPO" 2>&1 | tee -a "$LOG_FILE" || return 1
+    stop_requested && return 130
+    "${BORG_NICE[@]}" borg compact --lock-wait "$BORG_LOCK_WAIT" "$REPO" 2>&1 | tee -a "$LOG_FILE"
+}
+
+# A read error can leave a regular archive name containing only .borg_part_*
+# records. Borg hides those records unless --consider-part-files is requested.
+# Listing metadata does not require downloading the image.
+panzer_files() {
+    borg list --lock-wait "$BORG_LOCK_WAIT" --format '{type} {health} {size} {path}{NL}' "${REPO}::$1"
+}
+
+verify_panzer_archive() {
+    local archive="$1" img="$2" signature="$3" listing expected
+    shift 3
+    listing="$(panzer_files "$archive")" || return 1
+    [[ "$(panzer_image_stat "$img")" == "$signature" ]] || return 1
+    for expected in "${signature%%:*} ${img##*/}" "$@"; do
+        grep -Fxq -- "- healthy $expected" <<< "$listing" || return 1
+    done
+}
+
+# Keep one slot for the new, verified image. Count only normal image entries
+# towards the remaining slots. Include the same series' checkpoints explicitly.
+# Each output line contains the archive ID and its name, newest first.
+panzer_cleanup_plan() {
+    local pattern="$1" keep="$2" new="${3:-}" listing entry name base files i
+    local -a series=()
+    listing="$(borg list --lock-wait "$BORG_LOCK_WAIT" --consider-checkpoints --sort-by timestamp \
+        --format '{id} {archive}{NL}' --glob-archives "${pattern}*" "$REPO")" || return 1
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] || continue
+        [[ "$entry" =~ ^[0-9a-f]{64}\ [a-zA-Z0-9._+-]+$ ]] || return 1
+        name="${entry#* }"
+        base="$name"
+        if [[ "$name" =~ ^(.+)\.checkpoint(\.[0-9]+)?$ ]]; then base="${BASH_REMATCH[1]}"; fi
+        # shellcheck disable=SC2053
+        [[ "$base" == $pattern ]] && series+=("$entry")
+    done <<< "$listing"
+    i=$((${#series[@]} - 1))
+    if [[ -n "$new" ]]; then
+        # A concurrent upload, a missing archive or unexpected timestamps
+        # must never cause us to remove a newer backup.
+        (( i >= 0 )) && [[ "${series[i]#* }" == "$new" ]] || return 1
+        i=$((i-1))
+    fi
+    for (( ; i>=0; i-- )); do
+        name="${series[i]#* }"
+        if (( keep > 1 )) && [[ ! "$name" =~ \.checkpoint(\.[0-9]+)?$ ]]; then
+            files="$(panzer_files "$name")" || return 1
+            if grep -Eq '^- healthy [1-9][0-9]* .+\.(img\.zst(\.gpg)?|pzb)$' <<< "$files"; then
+                keep=$((keep-1))
+                continue
+            fi
+        fi
+        printf '%s\n' "${series[i]}"
+    done
+}
+
+panzer_plan_hash() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+
+preview_panzer_cleanup() {
+    local pattern="$1" keep="$2" plan entry interrupted
+    local -a entries=()
+    PANZER_PLAN_HASH=""
+    echo "$(say 'Löschen vor dem Upload: 0' 'Delete before upload: 0')"
+    [[ "$PRUNE_AFTER_CREATE" == yes ]] || return 0
+    plan="$(panzer_cleanup_plan "$pattern" "$keep")" || return 1
+    [[ -n "$plan" ]] || return 0
+    PANZER_PLAN_HASH="$(panzer_plan_hash "$plan")" || return 1
+    mapfile -t entries <<< "$plan"
+    interrupted="$(upload_marker_get archive || true)"
+    printf '%s %d\n' "$(say 'Optional nach Upload und Größenprüfung löschen:' 'Optional deletion after upload and size check:')" "${#entries[@]}"
+    for entry in "${entries[@]}"; do
+        if [[ "${entry#* }" == "$interrupted" ]]; then
+            printf '  - %s (%s)\n' "$interrupted" "$(say 'unterbrochener Versuch' 'interrupted attempt')"
+        else
+            printf '  - %s\n' "${entry#* }"
+        fi
+    done
+    return 2
+}
+
+run_panzer_cleanup() {
+    local plan hash entry
+    local -a names=()
+    [[ -n "$PANZER_PLAN_HASH" ]] || return 0
+    plan="$(panzer_cleanup_plan "$1" "$2" "$3")" || return 1
+    [[ -n "$plan" ]] || return 0
+    hash="$(panzer_plan_hash "$plan")" || return 1
+    if [[ "$PANZER_PLAN_HASH" != auto && "$PANZER_PLAN_HASH" != "$hash" ]]; then
+        say 'Archivliste geändert. Keine Archive gelöscht.' 'Archive list changed. No archives deleted.' | tee -a "$LOG_FILE"
+        return 1
+    fi
+    while IFS= read -r entry; do names+=("${entry#* }"); done <<< "$plan"
+    stop_requested && return 130
+    # Always qualify the first archive with :: so this cannot target the repo.
+    "${BORG_NICE[@]}" borg delete --list --lock-wait "$BORG_LOCK_WAIT" -- \
+        "${REPO}::${names[0]:?}" "${names[@]:1}" 2>&1 | tee -a "$LOG_FILE" || return 1
     stop_requested && return 130
     "${BORG_NICE[@]}" borg compact --lock-wait "$BORG_LOCK_WAIT" "$REPO" 2>&1 | tee -a "$LOG_FILE"
 }
@@ -1494,9 +1618,17 @@ interactive_archive_selection() {
 show_prune_preview() {
     local src="$1" img="${2:-}" pattern listing keep="$KEEP_LAST" pre=0 post=0 total i
     local -a archives=()
-    is_panzerbackup_source "$src" && keep="$KEEP_LAST_PANZERBACKUP"
+    local panzer=no
+    if [[ -n "$img" ]] || is_panzerbackup_source "$src"; then
+        panzer=yes
+        keep="$KEEP_LAST_PANZERBACKUP"
+    fi
     [[ "$keep" =~ ^[1-9][0-9]{0,8}$ ]] || { echo "Invalid retention: $keep" >&2; return 1; }
     pattern="$(archive_pattern "$src" "$img")" || return 1
+    if [[ "$panzer" == yes ]]; then
+        preview_panzer_cleanup "$pattern" "$keep"
+        return $?
+    fi
     listing="$(borg_with_ssh "$(borg_list_cmd)" --short --sort-by timestamp --glob-archives "$pattern" "$REPO")" || return 1
     if [[ -n "$listing" ]]; then mapfile -t archives <<< "$listing"; fi
     total=${#archives[@]}
@@ -1525,7 +1657,12 @@ show_upload_selection() {
     echo "$(say '═══════════════════════════════════════════════════════════' '═══════════════════════════════════════════════════════════')"
     echo ""
     
-    if ! detect_src_dir; then
+    local saved_img
+    saved_img="$(upload_marker_image)"
+    if [[ -n "$saved_img" ]]; then
+        check_panzer_source "$saved_img" >/dev/null || return 1
+        SRC_DIR="$(dirname -- "$saved_img")"
+    elif ! detect_src_dir; then
         return 1
     fi
     
@@ -1534,7 +1671,7 @@ show_upload_selection() {
     echo "$(say "Ziel-Repo: $REPO" "Target repo: $REPO")"
     
     local is_panzer=0
-    is_panzerbackup_source "$SRC_DIR" && is_panzer=1
+    if [[ -n "$saved_img" ]] || is_panzerbackup_source "$SRC_DIR"; then is_panzer=1; fi
     
     if (( is_panzer )); then
         echo -e "${B}$(say "Backup-Typ: PANZERBACKUP (behalte ${KEEP_LAST_PANZERBACKUP} Archive)" "Backup type: PANZERBACKUP (keep ${KEEP_LAST_PANZERBACKUP} archives)")${NC}"
@@ -1543,7 +1680,10 @@ show_upload_selection() {
     fi
     
     echo ""
-    if [[ "$PRUNE" == yes && "$PRUNE_BEFORE_CREATE" == yes ]]; then
+    if (( is_panzer )); then
+        echo "$(say 'Vor dem Image-Upload wird nichts gelöscht.' 'Nothing is deleted before the image upload.')"
+        echo ""
+    elif [[ "$PRUNE" == yes && "$PRUNE_BEFORE_CREATE" == yes ]]; then
         echo -e "${Y}$(say 'Alte Archive können schon vor dem Upload gelöscht werden.' 'Old archives may be deleted before the upload.')${NC}"
         echo ""
     fi
@@ -1555,7 +1695,8 @@ show_upload_selection() {
     
     local size img
     if (( is_panzer )); then
-        img="$(upload_marker_image || panzer_newest_image "$SRC_DIR" || true)"
+        img="$saved_img"
+        [[ -n "$img" ]] || img="$(panzer_newest_image "$SRC_DIR" || true)"
         if [[ -z "$img" ]]; then
             echo -e "${R}$(say '✗ Kein Panzerbackup-Image (*.img.zst[.gpg] / *.pzb) in diesem Verzeichnis. Ist die Backup-Platte eingehängt?' '✗ No Panzerbackup image (*.img.zst[.gpg] / *.pzb) in this directory. Is the backup disk mounted?')${NC}"
             return 1
@@ -1596,7 +1737,7 @@ do_upload_background() {
 
     echo -e "${G}$(say 'Starte Upload im Hintergrund (detached)...' 'Starting upload in background (detached)...')${NC}"
     if [[ -n "$UPLOAD_IMAGE" ]]; then
-        start_detached_worker upload --src-dir "$SRC_DIR" --image "$UPLOAD_IMAGE"
+        start_detached_worker upload --src-dir "$SRC_DIR" --image "$UPLOAD_IMAGE" --panzer-plan "$PANZER_PLAN_HASH"
     else
         start_detached_worker upload --src-dir "$SRC_DIR"
     fi
@@ -1622,8 +1763,12 @@ start_detached_worker() {
 # -------------------- Worker: Upload (foreground implementation) --------------------
 worker_upload() {
     local src_dir="${1:-$SRC_DIR}"
+    [[ -n "$UPLOAD_IMAGE" ]] || UPLOAD_IMAGE="$(upload_marker_image)"
     if [[ -n "$UPLOAD_IMAGE" ]]; then
-        [[ -f "$UPLOAD_IMAGE" ]] || { set_job_status "✗ UPLOAD: ERROR – image missing"; return 1; }
+        if [[ ! -f "$UPLOAD_IMAGE" ]]; then
+            set_job_status "$(say '✗ UPLOAD: Image fehlt – Backup-Platte prüfen' '✗ UPLOAD: Image missing – check backup drive')"
+            return 1
+        fi
         src_dir="$(dirname -- "$UPLOAD_IMAGE")"
     fi
 
@@ -1665,7 +1810,8 @@ worker_upload() {
     fi
 
     # Look for the image before pruning: without one nothing may be deleted.
-    local latest_img=""
+    local latest_img="" image_stat=""
+    local -a sidecars=()
     if [[ "$is_panzer" == "yes" ]]; then
         if [[ -n "$UPLOAD_IMAGE" ]]; then
             latest_img="$UPLOAD_IMAGE"
@@ -1675,6 +1821,10 @@ worker_upload() {
         if [[ -z "$latest_img" || ! -f "$latest_img" ]]; then
             set_job_status "$(say 'UPLOAD: FEHLER – Kein Panzerbackup-Image (*.img.zst[.gpg] / *.pzb) gefunden' 'UPLOAD: ERROR – No Panzerbackup image (*.img.zst[.gpg] / *.pzb) found')"
             echo -e "${R}$(say '✗ FEHLER: Kein Panzerbackup-Image (*.img.zst[.gpg] / *.pzb) gefunden' '✗ ERROR: No Panzerbackup image (*.img.zst[.gpg] / *.pzb) found')${NC}" | tee -a "$LOG_FILE"
+            return 1
+        fi
+        if ! image_stat="$(check_panzer_source "$latest_img" 2>> "$LOG_FILE")"; then
+            set_job_status "$(say '✗ UPLOAD: Image prüfen – siehe Log' '✗ UPLOAD: Check image – see log')"
             return 1
         fi
     fi
@@ -1694,7 +1844,7 @@ worker_upload() {
         return 1
     }
 
-    if [[ "$PRUNE" == yes && "$PRUNE_BEFORE_CREATE" == yes ]]; then
+    if [[ "$is_panzer" == no && "$PRUNE" == yes && "$PRUNE_BEFORE_CREATE" == yes ]]; then
         rm -f "$PRUNE_NEEDED_FLAG" 2>/dev/null || true
         set_job_status "$(say 'UPLOAD: Prune/Compact (vorher)...' 'UPLOAD: Prune/Compact (pre)...')"
         echo "$(say '┌─ SMART-PRUNE (vor Upload) ────────────────────────────┐' '┌─ SMART PRUNE (before upload) ────────────────────────┐')" | tee -a "$LOG_FILE"
@@ -1723,13 +1873,13 @@ worker_upload() {
     local rc=0 upload_error_hint=""
 
     if [[ "$is_panzer" == "yes" ]]; then
-        local base img sha sfd
+        local base img sha sfd side size
         img="$latest_img"
         if [[ "$(upload_marker_image)" == "$img" ]]; then
-            echo "$(say 'Setze unterbrochenen Upload fort: Borg liest die Datei lokal komplett ein und überträgt nur, was noch fehlt.' \
-                        'Resuming interrupted upload: Borg reads the file locally in full and only transfers what is still missing.')" | tee -a "$LOG_FILE"
+            echo "$(say 'Setze Upload fort. Borg liest das Image erneut und verwendet gespeicherte Blöcke wieder.' \
+                        'Resuming upload. Borg rereads the image and reuses stored chunks.')" | tee -a "$LOG_FILE"
         fi
-        upload_marker_write "$src_dir" "$img" "$archive_name"
+        upload_marker_write "$src_dir" "$img" "$archive_name" "$image_stat"
         if [[ "$img" == *.pzb ]]; then
             base="${img%.pzb}"
         elif [[ "$img" == *.img.zst.gpg ]]; then
@@ -1741,14 +1891,18 @@ worker_upload() {
         # A .pzb carries its partition table inside the container, so no
         # .sfdisk sidecar exists - it is added only when it is really there.
         sfd="${base}.sfdisk"
+        for side in "$sha" "$sfd"; do
+            [[ -f "$side" ]] || continue
+            size="$(stat -c %s -- "$side")" || return 1
+            sidecars+=("$size ${side##*/}")
+        done
 
         local include_file
         include_file="$(mktemp)"
 
         {
             basename -- "$img"
-            [[ -f "$sha" ]] && basename -- "$sha"
-            [[ -f "$sfd" ]] && basename -- "$sfd"
+            for side in "${sidecars[@]}"; do printf '%s\n' "${side#* }"; done
             [[ -f "${src_dir}/LATEST_OK" ]] && echo "LATEST_OK"
             [[ -f "${src_dir}/LATEST_OK.sha256" ]] && echo "LATEST_OK.sha256"
             [[ -f "${src_dir}/LATEST_OK.sfdisk" ]] && echo "LATEST_OK.sfdisk"
@@ -1763,6 +1917,17 @@ worker_upload() {
 
         run_upload_create "$src_dir" "$archive_name" "$include_file" || rc=$?
         rm -f "$include_file" 2>/dev/null || true
+        if (( rc == 0 )); then
+            set_job_status "$(say 'UPLOAD: Prüfe Image im Archiv...' 'UPLOAD: Checking archived image...')"
+            if ! verify_panzer_archive "$archive_name" "$img" "$image_stat" "${sidecars[@]}" 2>> "$LOG_FILE"; then
+                say 'Image oder Begleitdateien nicht bestätigt. Alte Archive und Upload-Status bleiben erhalten.' \
+                    'Could not verify image or sidecars. Keeping previous archives and resume state.' | tee -a "$LOG_FILE"
+                rc=1
+            else
+                say 'Image und vorhandene Begleitdateien im Archiv nach Name und Größe geprüft.' \
+                    'Verified image and available sidecar names and sizes in the archive.' | tee -a "$LOG_FILE"
+            fi
+        fi
     else
         upload_marker_write "$src_dir" "" "$archive_name"
         run_upload_create "$src_dir" "$archive_name" || rc=$?
@@ -1782,9 +1947,15 @@ worker_upload() {
         set_job_status "$(say '✓ UPLOAD: Abgeschlossen' '✓ UPLOAD: Finished')"
         upload_marker_clear
 
-        if [[ "${PRUNE_AFTER_CREATE:-yes}" == "yes" && "${PRUNE:-yes}" == "yes" ]]; then
+        if [[ "$PRUNE_AFTER_CREATE" == yes && "$PRUNE" == yes && ( "$is_panzer" == no || -n "$PANZER_PLAN_HASH" ) ]]; then
             set_job_status "$(say 'UPLOAD: Prune/Compact (nachher)...' 'UPLOAD: Prune/Compact (post)...')"
-            if ! run_retention "$prune_pattern" "$keep_setting" && ! stop_requested; then
+            local cleanup_rc=0
+            if [[ "$is_panzer" == yes ]]; then
+                run_panzer_cleanup "$prune_pattern" "$keep_setting" "$archive_name" 2>> "$LOG_FILE" || cleanup_rc=$?
+            else
+                run_retention "$prune_pattern" "$keep_setting" || cleanup_rc=$?
+            fi
+            if (( cleanup_rc != 0 )) && ! stop_requested; then
                 set_job_status "$(say '✓ UPLOAD: Gespeichert – FEHLER bei Bereinigung' '✓ UPLOAD: Stored – cleanup ERROR')"
                 return 1
             fi
@@ -2476,7 +2647,7 @@ show_next_step_hint() {
         started="$(upload_marker_get started)"
         img="$(upload_marker_get image)"
         started_txt="$(date -d "@${started:-0}" '+%d.%m.%Y %H:%M' 2>/dev/null || echo '?')"
-        lines+=("$(say "⚠ Der letzte Upload wurde nicht fertig (gestartet ${started_txt})." "⚠ The last upload did not finish (started ${started_txt}).")")
+        lines+=("$(say "⚠ Der letzte Upload ist nicht als abgeschlossen bestätigt (Start ${started_txt})." "⚠ The last upload is unconfirmed (started ${started_txt}).")")
         if [[ "$job" == *"Repo-Lock"* || "$job" == *"repo lock"* ]]; then
             lines+=("$(say '   Ein anderes Programm (z. B. Vorta) hat den Repo-Lock gebrochen und' '   Another program (e.g. Vorta) broke the repo lock and may have')")
             lines+=("$(say '   evtl. gleichzeitig ins Repo geschrieben. Vor dem Fortsetzen prüfen:' '   written into the repo at the same time. Before resuming, check:')")
@@ -2487,8 +2658,7 @@ show_next_step_hint() {
             lines+=("$(say '→ Die Datei ist gerade nicht erreichbar: Backup-Platte' '→ The file is not reachable right now: connect and')")
             lines+=("$(say '  anschließen bzw. einhängen, dann 1 wählen.' '  mount the backup disk, then choose 1.')")
         else
-            lines+=("$(say '→ Wähle 1, um ihn fortzusetzen. Bereits hochgeladene' '→ Choose 1 to resume it. Parts already uploaded')")
-            lines+=("$(say '  Teile werden nicht noch einmal übertragen.' '  are not transferred again.')")
+            lines+=("$(say '→ Mit 1 fortsetzen. Borg verwendet gespeicherte Blöcke wieder.' '→ Resume with 1. Borg reuses stored chunks.')")
         fi
         if [[ "$job" == *"FEHLER"* || "$job" == *"ERROR"* ]]; then
             lines+=("$(say '  Ursache des Abbruchs steht im Log: 5' '  The cause is in the log: 5')")
@@ -2578,6 +2748,7 @@ if [[ "${1:-}" == "--worker" ]]; then
             --archive)   worker_archive="${2:-}"; shift 2 || true ;;
             --dest-dir)  worker_dest_dir="${2:-}"; shift 2 || true ;;
             --image)     UPLOAD_IMAGE="${2:-}"; shift 2 || true ;;
+            --panzer-plan) PANZER_PLAN_HASH="${2:-}"; shift 2 || true ;;
             *) shift || true ;;
         esac
     done
@@ -2616,7 +2787,9 @@ if [[ $# -gt 0 ]]; then
 
     case "$cmd" in
         upload)
-            detect_src_dir >/dev/null 2>&1 || true
+            PANZER_PLAN_HASH=auto
+            UPLOAD_IMAGE="$(upload_marker_image)"
+            [[ -n "$UPLOAD_IMAGE" ]] || detect_src_dir >/dev/null 2>&1 || true
             worker_upload "$SRC_DIR"
             exit $?
             ;;
@@ -2696,9 +2869,10 @@ while true; do
                 fi
                 
                 UPLOAD_IMAGE=""
-                if is_panzerbackup_source "$SRC_DIR"; then
+                PANZER_PLAN_HASH=""
+                resume_img="$(upload_marker_image)"
+                if [[ -n "$resume_img" ]] || is_panzerbackup_source "$SRC_DIR"; then
                     latest_img_preview="$(panzer_newest_image "$SRC_DIR" || true)"
-                    resume_img="$(upload_marker_image || true)"
                     if [[ -n "$resume_img" ]]; then
                         if [[ -n "$latest_img_preview" && "$latest_img_preview" != "$resume_img" ]]; then
                             echo -e "${Y}$(say 'Der unterbrochene Upload betraf eine ältere Datei. Inzwischen gibt es eine neuere:' 'The interrupted upload was for an older file. A newer one exists now:')${NC}"
@@ -2713,9 +2887,8 @@ while true; do
                     if [[ -n "$resume_img" ]]; then
                         UPLOAD_IMAGE="$resume_img"
                         latest_img_preview="$resume_img"
-                        echo -e "${G}$(say '↻ Der unterbrochene Upload wird fortgesetzt.' '↻ The interrupted upload will be resumed.')${NC}"
-                        echo "$(say '  Borg liest die Datei zuerst lokal komplett ein (bei großen Images dauert' '  Borg first reads the whole file locally (for large images this takes')"
-                        echo "$(say '  das eine Weile) und überträgt dann nur, was noch fehlt.' '  a while) and then only transfers what is still missing.')"
+                        echo -e "${G}$(say '↻ Zum Fortsetzen ausgewählt.' '↻ Selected for resume.')${NC}"
+                        echo "$(say '  Borg liest das Image erneut von Anfang an und verwendet gespeicherte Blöcke wieder.' '  Borg rereads the image from the start and reuses stored chunks.')"
                         echo ""
                     fi
                     UPLOAD_IMAGE="$latest_img_preview"
@@ -2747,6 +2920,12 @@ while true; do
                         echo "$(say 'Upload abgebrochen.' 'Upload cancelled.')"
                         pause
                         continue
+                    elif (( prune_rc == 2 )) && [[ -n "$UPLOAD_IMAGE" ]]; then
+                        read -r -p "$(say 'Erst nach Prüfung löschen? JA zum Bestätigen, Enter zum Behalten: ' 'Delete only after verification? YES to confirm, Enter to keep all: ')" prune_confirm
+                        if [[ "$prune_confirm" != "JA" && "$prune_confirm" != "YES" ]]; then
+                            PANZER_PLAN_HASH=""
+                            echo "$(say 'Alle bisherigen Archive bleiben erhalten.' 'Keeping all existing archives.')"
+                        fi
                     elif (( prune_rc == 2 )); then
                         read -r -p "$(say 'Alte Backups wie gezeigt löschen? (JA zum Bestätigen): ' 'Delete old backups as shown? (type YES to confirm): ')" prune_confirm
                         if [[ "$prune_confirm" != "JA" && "$prune_confirm" != "YES" ]]; then

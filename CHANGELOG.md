@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here.
 
+## v1.8.26 - 2026-12-29
+
+- Protect the previous Panzerbackup when a USB drive disconnects or an upload fails. Image uploads never delete archives before creation, even with `PRUNE_BEFORE_CREATE=yes`.
+- Resume the recorded image with option **1**. Borg rereads it and reuses stored chunks. Existing resume markers still work. New markers also detect changes in image size or modification time.
+- Press **Enter** at the cleanup prompt to keep all archives and continue to upload confirmation. **YES** or **JA** authorizes cleanup after the checks. The preview includes checkpoints and flags the interrupted attempt.
+- Require a successful Borg exit and check the new image and available checksum and partition table entries by name, size and Borg health status. These checks use metadata and do not download the image.
+- Skip interactive cleanup if the approved deletion list changes. Checkpoints and archives without a usable image entry no longer count toward the Panzerbackup retention limit. Allow enough space for both backups during the upload.
+
 ## v1.8.25 - 2026-12-26
 
 - Show the archives selected for deletion before creation and after a successful upload. With a retention of one, the previous copy now appears in the second list.
