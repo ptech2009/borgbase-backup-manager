@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BorgBase Backup Manager v1.8.28
+# BorgBase Backup Manager v1.8.29
 #
 # Features / Fixes:
 # - SECURITY FIX: Uses BORG_PASSCOMMAND to prevent environment leak
@@ -50,7 +50,7 @@ fi
 
 # -------------------- UI constants --------------------
 APP_NAME="BorgBase Backup Manager"
-APP_VERSION="v1.8.28"
+APP_VERSION="v1.8.29"
 
 strip_ansi() { sed -r 's/\x1B\[[0-9;]*[mK]//g'; }
 
@@ -1549,17 +1549,25 @@ preview_panzer_cleanup() {
 }
 
 run_panzer_cleanup() {
-    local plan hash entry
+    local plan hash entry name approved=""
     local -a names=()
     [[ -n "$PANZER_PLAN_HASH" ]] || return 0
     plan="$(panzer_cleanup_plan "$1" "$2" "$3")" || return 1
     [[ -n "$plan" ]] || return 0
-    hash="$(panzer_plan_hash "$plan")" || return 1
+    # A retry after a network error leaves checkpoints of the archive that has
+    # just been verified. They cannot be in the approved list, so delete them
+    # without treating them as a change. Any other difference still aborts.
+    while IFS= read -r entry; do
+        name="${entry#* }"
+        names+=("$name")
+        if [[ "$name" =~ ^(.+)\.checkpoint(\.[0-9]+)?$ && "${BASH_REMATCH[1]}" == "$3" ]]; then continue; fi
+        approved+="${approved:+$'\n'}$entry"
+    done <<< "$plan"
+    hash="$(panzer_plan_hash "$approved")" || return 1
     if [[ "$PANZER_PLAN_HASH" != auto && "$PANZER_PLAN_HASH" != "$hash" ]]; then
         say 'Archivliste geändert. Keine Archive gelöscht.' 'Archive list changed. No archives deleted.' | tee -a "$LOG_FILE"
         return 1
     fi
-    while IFS= read -r entry; do names+=("${entry#* }"); done <<< "$plan"
     stop_requested && return 130
     # Always qualify the first archive with :: so this cannot target the repo.
     "${BORG_NICE[@]}" borg delete --list --lock-wait "$BORG_LOCK_WAIT" -- \

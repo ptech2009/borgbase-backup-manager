@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here.
 
+## v1.8.29 - 2027-01-01
+
+- Fixed: after a network interruption and automatic retry, a successful Panzerbackup upload could end with "Stored – cleanup ERROR" and keep the old archives. Checkpoints left by the retry were mistaken for a change to the approved deletion list. They are now removed together with the approved archives once the new image has been verified.
+- Any other change to the archive list still stops the cleanup without deleting anything.
+- Added a regression test with a disposable Borg repository.
+
 ## v1.8.28 - 2026-12-29
 
 - The Job and Repo lines now follow your German or English selection in the menu and live view, including during transfers started in another language. Existing status files work without clearing them.

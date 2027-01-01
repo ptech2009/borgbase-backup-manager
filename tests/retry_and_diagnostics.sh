@@ -360,4 +360,36 @@ if command -v borg >/dev/null 2>&1; then
     [[ "$left" != *"$prior"* && "$left" == *"$neighbor"* ]] || fail 'host isolation'
     assert_eq "$(grep -cE '^panzerbackup-web-[0-9]' <<< "$left")" 1 'correct resumed host'
     echo 'PASS post-prune preview, selected image and overlapping host names'
+
+    # A retry leaves checkpoints of the new archive. They must not block the
+    # approved cleanup, while any unrelated new entry still must.
+    pattern="$(archive_pattern "$SRC_DIR" "$UPLOAD_IMAGE")"
+    for case in retry foreign; do
+        REPO="$test_dir/cleanup-$case"
+        borg init --encryption=none "$REPO"
+        borg create --timestamp 2026-01-01T00:00:00 "$REPO::$prior" "$UPLOAD_IMAGE"
+        prune_rc=0
+        preview_panzer_cleanup "$pattern" 1 >/dev/null || prune_rc=$?
+        assert_eq "$prune_rc" 2 "$case preview"
+        new=panzerbackup-web-2026-01-05-000000
+        borg create --timestamp 2026-01-05T00:00:00 "$REPO::$new.checkpoint" "$test_dir/source/file"
+        borg create --timestamp 2026-01-05T00:10:00 "$REPO::$new.checkpoint.1" "$test_dir/source/file"
+        if [[ "$case" == foreign ]]; then
+            borg create --timestamp 2026-01-04T00:00:00 \
+                "$REPO::panzerbackup-web-2026-01-04-000000.checkpoint" "$test_dir/source/file"
+        fi
+        borg create --timestamp 2026-01-05T00:20:00 "$REPO::$new" "$UPLOAD_IMAGE"
+        cleanup_rc=0
+        run_panzer_cleanup "$pattern" 1 "$new" >/dev/null || cleanup_rc=$?
+        left="$(borg list --consider-checkpoints --short --glob-archives 'panzerbackup-web-2*' "$REPO")"
+        if [[ "$case" == retry ]]; then
+            assert_eq "$cleanup_rc" 0 'cleanup after retry'
+            assert_eq "$left" "$new" 'retry checkpoints and old archive removed'
+        else
+            assert_eq "$cleanup_rc" 1 'unrelated change stops cleanup'
+            assert_eq "$(wc -l <<< "$left")" 5 'nothing deleted after unrelated change'
+        fi
+    done
+    PANZER_PLAN_HASH=""
+    echo 'PASS cleanup after network retry and unrelated archive changes'
 fi

@@ -2,7 +2,7 @@
 
 A secure, production-ready backup management tool for uploading and downloading Panzerbackup artifacts to/from BorgBase repositories using BorgBackup.
 
-[![Version](https://img.shields.io/badge/version-1.8.28-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.8.29-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Bash](https://img.shields.io/badge/Bash-4.0%2B-green.svg)](https://www.gnu.org/software/bash/)
 [![BorgBackup](https://img.shields.io/badge/BorgBackup-1.2%2B-blue.svg)](https://www.borgbackup.org/)
@@ -170,7 +170,7 @@ Maintainers sign the final script locally with `RELEASE_SIGNING_KEY=/path/to/pri
 When you select **Upload** from the menu:
 
 1. Select the source and choose whether to resume an interrupted upload.
-2. For Panzerbackup, review the optional cleanup list. Press **Enter** to keep every existing archive for this run. Type **YES** or **JA** to authorize cleanup after the upload and checks. The manager skips cleanup if the deletion list changes. For ordinary data directories, declining a planned deletion still cancels the upload.
+2. For Panzerbackup, review the optional cleanup list. Press **Enter** to keep every existing archive for this run. Type **YES** or **JA** to authorize cleanup after the upload and checks. The manager skips cleanup if the deletion list changes. Checkpoints left by network retries of the new upload do not count as a change and are removed with the approved archives. For ordinary data directories, declining a planned deletion still cancels the upload.
 3. Confirm the upload separately. Follow the background job with **9**. A failed cleanup is reported separately.
 
 The menu shows a **What now?** box under the status lines whenever there is something to do or to know, for example after a reboot during an upload.
