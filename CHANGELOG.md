@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here.
 
+## v1.8.30 - 2027-01-01
+
+- Option **4** now re-reads the repository and also updates the **Job** line. If an upload was stored but its cleanup failed or was interrupted, and the old archives have since been removed (for example in Vorta), the status changes to "Finished". Remaining archives, including checkpoints that Vorta does not show, are listed. The menu offers to delete exactly these after typing **YES** or **JA**; Enter keeps them.
+- Added the command `refresh` for the same check without the menu. It never deletes anything.
+- The **What now?** box now says that the backup is stored when only the cleanup failed.
+
 ## v1.8.29 - 2027-01-01
 
 - Fixed: after a network interruption and automatic retry, a successful Panzerbackup upload could end with "Stored – cleanup ERROR" and keep the old archives. Checkpoints left by the retry were mistaken for a change to the approved deletion list. They are now removed together with the approved archives once the new image has been verified.

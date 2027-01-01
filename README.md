@@ -139,7 +139,7 @@ Run the script without arguments to access the interactive menu:
 1. **Upload** - Upload Panzerbackup with smart prune preview (shown as **Resume interrupted upload** after an unfinished upload)
 2. **Download** - Select and download an archive
 3. **List Archives** - Show all backups in repository
-4. **Test Connection** - Verify repository access
+4. **Re-read Repo** - Verify repository access and clear a cleanup error once the old archives are gone
 5. **View Log** - Browse operation logs
 6. **Show Settings** - Display current configuration
 7. **Clear Status** - Reset status displays
@@ -171,7 +171,7 @@ When you select **Upload** from the menu:
 
 1. Select the source and choose whether to resume an interrupted upload.
 2. For Panzerbackup, review the optional cleanup list. Press **Enter** to keep every existing archive for this run. Type **YES** or **JA** to authorize cleanup after the upload and checks. The manager skips cleanup if the deletion list changes. Checkpoints left by network retries of the new upload do not count as a change and are removed with the approved archives. For ordinary data directories, declining a planned deletion still cancels the upload.
-3. Confirm the upload separately. Follow the background job with **9**. A failed cleanup is reported separately.
+3. Confirm the upload separately. Follow the background job with **9**. A failed cleanup is reported separately. If you remove the old archives yourself, for example in Vorta, choose **4** or run `./borgbase_manager.sh refresh` to compare the status with the repository. Leftovers are listed, including checkpoints that Vorta hides. Only the menu offers to delete them, after typing **YES** or **JA**.
 
 The menu shows a **What now?** box under the status lines whenever there is something to do or to know, for example after a reboot during an upload.
 

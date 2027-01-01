@@ -50,7 +50,7 @@ fi
 
 # -------------------- UI constants --------------------
 APP_NAME="BorgBase Backup Manager"
-APP_VERSION="v1.8.29"
+APP_VERSION="v1.8.30"
 
 strip_ansi() { sed -r 's/\x1B\[[0-9;]*[mK]//g'; }
 
@@ -1576,6 +1576,120 @@ run_panzer_cleanup() {
     "${BORG_NICE[@]}" borg compact --lock-wait "$BORG_LOCK_WAIT" "$REPO" 2>&1 | tee -a "$LOG_FILE"
 }
 
+# Name of the archive written by the most recent upload, according to the log.
+last_logged_archive() {
+    [[ -r "$LOG_FILE" ]] || return 1
+    tac -- "$LOG_FILE" 2>/dev/null | awk '
+        sub(/^│ (Archiv-Name|Archive name): /, "") { print; found = 1; exit }
+        END { exit !found }'
+}
+
+# The job line keeps the result of the last run. If only its cleanup failed,
+# the leftovers may since have been removed elsewhere (e.g. in Vorta). Compare
+# with the repository and clear the error only when nothing is left. Read-only.
+REFRESH_LEFTOVERS=""
+refresh_cleanup_status() {
+    REFRESH_LEFTOVERS=""
+    local s archive pattern data_pattern listing leftovers="" keep count
+    local d='[0-9]' stamp='[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}'
+    # Do not block the menu for the long upload lock timeout.
+    local BORG_LOCK_WAIT="$BORG_TEST_LOCK_WAIT"
+    is_running && return 0
+    s="$(tail -n1 "$JOB_STATUS_FILE" 2>/dev/null || true)"
+    case "$s" in
+        "${STATUS_DE[cleanup_failed]}"|"${STATUS_EN[cleanup_failed]}"|\
+        "${STATUS_DE[cleanup_interrupted]}"|"${STATUS_EN[cleanup_interrupted]}") ;;
+        *) return 0 ;;
+    esac
+    echo ""
+    say 'Gleiche Job-Status mit dem Repo ab...' 'Comparing job status with the repository...'
+    archive="$(last_logged_archive || true)"
+    if [[ ! "$archive" =~ ^[a-zA-Z0-9._+-]+$ || ! "$archive" =~ $stamp ]]; then
+        say 'Letztes Archiv im Log nicht gefunden. Status bleibt; mit 7 löschen.' \
+            'Last archive not found in the log. Status kept; clear it with 7.'
+        return 1
+    fi
+    pattern="${archive/"${BASH_REMATCH[0]}"/$d$d$d$d-$d$d-$d$d-$d$d$d$d$d$d}"
+    data_pattern="$(build_data_archive_name BORGDATEPLACEHOLDER)"
+    if [[ "$archive" =~ ^"${data_pattern%BORGDATEPLACEHOLDER}"${stamp}$ ]]; then
+        keep="$KEEP_LAST"
+        listing="$(borg list --lock-wait "$BORG_LOCK_WAIT" --consider-checkpoints --sort-by timestamp \
+            --format '{archive}{NL}' --glob-archives "${pattern}" "$REPO" 2>> "$LOG_FILE")" || listing=""
+        if ! grep -Fxq -- "$archive" <<< "$listing"; then listing=""; fi
+        if [[ -n "$listing" ]]; then
+            count="$(wc -l <<< "$listing")"
+            if (( count > keep )); then leftovers="$(head -n "$((count - keep))" <<< "$listing")"; fi
+        fi
+    else
+        keep="$KEEP_LAST_PANZERBACKUP"
+        listing="$(panzer_files "$archive" 2>> "$LOG_FILE")" || listing=""
+        if ! grep -Eq '^- healthy [1-9][0-9]* .+\.(img\.zst(\.gpg)?|pzb)$' <<< "$listing" \
+                || ! leftovers="$(panzer_cleanup_plan "$pattern" "$keep" "$archive" 2>> "$LOG_FILE")"; then
+            listing=""
+        fi
+        leftovers="$(cut -d' ' -f2- <<< "$leftovers")"
+    fi
+    if [[ -z "$listing" ]]; then
+        say "Nicht bestätigt: ${archive} fehlt, ist nicht das neueste Archiv oder das Repo ist nicht lesbar. Status bleibt." \
+            "Not confirmed: ${archive} is missing, is not the newest archive, or the repo is unreadable. Status kept."
+        return 1
+    fi
+    if [[ -n "$leftovers" ]]; then
+        say 'Backup vorhanden, aber diese alten Archive sind noch da:' 'Backup present, but these old archives remain:'
+        printf '%s\n' "$leftovers" | sed 's/^/  - /'
+        if [[ "$leftovers" == *.checkpoint* ]]; then
+            say '  (.checkpoint = Zwischenstand eines unterbrochenen Uploads, in Vorta nicht sichtbar)' \
+                '  (.checkpoint = partial state of an interrupted upload, not shown in Vorta)'
+        fi
+        say 'Status bleibt. Löschen geht im Menü mit 4.' 'Status kept. Delete them with 4 in the menu.'
+        REFRESH_LEFTOVERS="$leftovers"
+        return 1
+    fi
+    is_running && return 0
+    set_job_status "$(status_text upload_done)"
+    rm -f "$PRUNE_NEEDED_FLAG" 2>/dev/null || true
+    echo -e "${G}$(say "✓ ${archive} vorhanden, keine alten Archive übrig. Status aktualisiert." \
+        "✓ ${archive} present, no old archives left. Status updated.")${NC}"
+    [[ "${1:-}" == compacted ]] || say '  Hinweis: Gelöschte Archive geben den Platz erst nach „borg compact“ frei (in Vorta: Komprimieren/Compact).' \
+        '  Note: deleted archives only free space after "borg compact" (in Vorta: Compact).'
+}
+
+refresh_repo_status() {
+    REFRESH_LEFTOVERS=""
+    test_connection || return 1
+    refresh_cleanup_status
+}
+
+# Menu only: delete exactly the leftovers that were just listed.
+offer_leftover_cleanup() {
+    local shown="$REFRESH_LEFTOVERS" confirm
+    local -a names=()
+    [[ -n "$shown" ]] || return 0
+    echo ""
+    read -r -p "$(say 'Diese Archive endgültig löschen? JA zum Bestätigen, Enter zum Behalten: ' 'Permanently delete these archives? YES to confirm, Enter to keep: ')" confirm || return 1
+    if [[ "$confirm" != "JA" && "$confirm" != "YES" ]]; then
+        say 'Nichts gelöscht.' 'Nothing deleted.'
+        return 0
+    fi
+    # The repository may have changed while the prompt was open.
+    refresh_cleanup_status >/dev/null || true
+    if is_running || [[ "$REFRESH_LEFTOVERS" != "$shown" ]]; then
+        say 'Archivliste geändert. Keine Archive gelöscht.' 'Archive list changed. No archives deleted.'
+        return 1
+    fi
+    mapfile -t names <<< "$shown"
+    say 'Lösche und gebe Speicherplatz frei. Das kann einige Minuten dauern...' \
+        'Deleting and freeing space. This can take several minutes...'
+    # Always qualify the first archive with :: so this cannot target the repo.
+    if ! "${BORG_NICE[@]}" borg delete --list --lock-wait "$BORG_LOCK_WAIT" -- \
+            "${REPO}::${names[0]:?}" "${names[@]:1}" 2>&1 | tee -a "$LOG_FILE" \
+        || ! "${BORG_NICE[@]}" borg compact --lock-wait "$BORG_LOCK_WAIT" "$REPO" 2>&1 | tee -a "$LOG_FILE"; then
+        echo -e "${R}$(say '✗ Bereinigung fehlgeschlagen – siehe oben bzw. Log (5). Status bleibt.' '✗ Cleanup failed – see above or the log (5). Status kept.')${NC}"
+        return 1
+    fi
+    refresh_cleanup_status compacted
+}
+
 # -------------------- Interactive manual archive selection with IMMEDIATE deletion --------------------
 interactive_archive_selection() {
     echo ""
@@ -2910,6 +3024,9 @@ show_next_step_hint() {
         lines+=("$(say '→ Wähle 1, um ihn erneut zu starten. Bereits hochgeladene' '→ Choose 1 to start it again. Parts already uploaded')")
         lines+=("$(say '  Teile werden nicht noch einmal übertragen.' '  are not transferred again.')")
         lines+=("$(say '  Nicht erneut starten, nur Hinweis entfernen: 7' '  Do not start again, just remove this hint: 7')")
+    elif [[ "$job" == "${STATUS_DE[cleanup_failed]}" || "$job" == "${STATUS_EN[cleanup_failed]}" ]]; then
+        lines+=("$(say '✓ Dein Backup ist gespeichert, nur das Aufräumen schlug fehl.' '✓ Your backup is stored, only the cleanup failed.')")
+        lines+=("$(say '→ Alte Archive schon gelöscht? Mit 4 neu einlesen. Details: 5 (Log).' '→ Old archives already deleted? Re-read with 4. Details: 5 (log).')")
     elif [[ "$job" == *"FEHLER"* || "$job" == *"ERROR"* ]]; then
         lines+=("$(say '✗ Der letzte Job ist mit einem Fehler beendet worden.' '✗ The last job ended with an error.')")
         lines+=("$(say '→ Details: 5 (Log). Verbindung prüfen: 4.' '→ Details: 5 (log). Check connection: 4.')")
@@ -2944,7 +3061,7 @@ show_menu() {
     fi
     echo -e "${C}2)  $(say 'Backup von BorgBase herunterladen' 'Download backup from BorgBase')${NC}"
     echo -e "${C}3)  $(say 'Alle Archive auflisten' 'List all archives')${NC}"
-    echo -e "${C}4)  $(say 'Verbindung zum Repo testen' 'Test repo connection')${NC}"
+    echo -e "${C}4)  $(say 'Repo neu einlesen (Verbindung & Status prüfen)' 'Re-read repo (check connection & status)')${NC}"
     echo -e "${C}5)  $(say 'Log-Datei anzeigen' 'Show log file')${NC}"
     echo -e "${C}6)  $(say 'Einstellungen anzeigen' 'Show settings')${NC}"
     echo -e "${C}7)  $(say 'Status löschen' 'Clear status')${NC}"
@@ -3016,7 +3133,7 @@ fi
 
 # Non-interactive CLI mode
 if [[ $# -gt 0 ]]; then
-    if [[ "$1" != "diagnose" ]]; then maybe_inhibit_exec "$@"; fi
+    if [[ "$1" != "diagnose" && "$1" != "refresh" ]]; then maybe_inhibit_exec "$@"; fi
 
     [[ -z "${UI_LANG:-}" ]] && UI_LANG="de"
 
@@ -3055,6 +3172,10 @@ if [[ $# -gt 0 ]]; then
             echo "$(get_job_status_formatted)"
             exit 0
             ;;
+        refresh)
+            rc=0; refresh_repo_status || rc=$?
+            exit "$rc"
+            ;;
         diagnose)
             diagnose_job
             exit 0
@@ -3071,6 +3192,7 @@ if [[ $# -gt 0 ]]; then
             echo "  $0 repair"
             echo "  $0 install-service"
             echo "  $0 status"
+            echo "  $0 refresh"
             echo "  $0 diagnose"
             echo "  $0 stop"
             exit 2
@@ -3208,7 +3330,8 @@ while true; do
             ;;
         4)
             echo "$(say 'Teste Verbindung...' 'Testing connection...')"
-            test_connection || true
+            refresh_repo_status || true
+            offer_leftover_cleanup || true
             pause
             ;;
         5)

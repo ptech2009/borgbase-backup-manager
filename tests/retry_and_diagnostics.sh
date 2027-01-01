@@ -392,4 +392,57 @@ if command -v borg >/dev/null 2>&1; then
     done
     PANZER_PLAN_HASH=""
     echo 'PASS cleanup after network retry and unrelated archive changes'
+
+    # Re-reading the repo clears a cleanup error only if nothing is left over.
+    REPO="$test_dir/refresh"
+    LOG_FILE="$test_dir/refresh.log"
+    AUTO_TEST_SSH=no AUTO_TEST_REPO=yes
+    borg init --encryption=none "$REPO"
+    printf '│ Archive name: %s\nnoise\r\n│ Archiv-Name: %s\n' "$prior" "$new" > "$LOG_FILE"
+    borg create --timestamp 2026-01-01T00:00:00 "$REPO::$prior" "$UPLOAD_IMAGE"
+    borg create --timestamp 2026-01-01T00:00:00 "$REPO::$neighbor" "$UPLOAD_IMAGE"
+    expect_refresh() {
+        local want_rc="$1" want_key="$2" text="$3" out got=0
+        set_job_status "${STATUS_DE[cleanup_failed]}"
+        out="$(refresh_repo_status)" || got=$?
+        assert_eq "$got" "$want_rc" "refresh rc: $text"
+        assert_eq "$(get_job_status)" "${STATUS_EN[$want_key]}" "refresh status: $text"
+        [[ "$out" == *"$text"* ]] || fail "refresh output lacks: $text"
+    }
+    expect_refresh 1 cleanup_failed 'Not confirmed'
+    borg create --timestamp 2026-01-05T00:10:00 "$REPO::$new.checkpoint" "$test_dir/source/file"
+    borg create --timestamp 2026-01-05T00:20:00 "$REPO::$new" "$UPLOAD_IMAGE"
+    expect_refresh 1 cleanup_failed "- $prior"
+    # Keep by default, refuse a changed list, otherwise delete what was shown.
+    refresh_repo_status >/dev/null || true
+    offer_leftover_cleanup <<< '' >/dev/null || fail 'declined leftover cleanup'
+    assert_eq "$(borg list --consider-checkpoints --short "$REPO" | wc -l)" 4 'Enter keeps leftovers'
+    borg delete "$REPO::$prior"
+    offer_leftover_cleanup <<< YES >/dev/null && fail 'deleted a changed list'
+    assert_eq "$(borg list --consider-checkpoints --short "$REPO" | wc -l)" 3 'changed list deletes nothing'
+    expect_refresh 1 cleanup_failed "- $new.checkpoint"
+    refresh_repo_status >/dev/null || true
+    offer_leftover_cleanup <<< YES >/dev/null || fail 'confirmed leftover cleanup'
+    assert_eq "$(get_job_status)" "${STATUS_EN[upload_done]}" 'status after leftover cleanup'
+    touch "$PRUNE_NEEDED_FLAG"
+    expect_refresh 0 upload_done 'no old archives left'
+    [[ ! -e "$PRUNE_NEEDED_FLAG" ]] || fail 'cleanup flag kept'
+    assert_eq "$(borg list --short "$REPO" | wc -l)" 2 'refresh deletes nothing'
+    # An upload error is not a cleanup error and must survive a re-read.
+    set_job_status "${STATUS_EN[upload_failed]}"
+    refresh_repo_status >/dev/null || fail 'refresh with upload error'
+    assert_eq "$(get_job_status)" "${STATUS_EN[upload_failed]}" 'upload error kept'
+    : > "$LOG_FILE"
+    expect_refresh 1 cleanup_failed 'not found in the log'
+    # Ordinary data archives use their own retention.
+    KEEP_LAST=1
+    data_old="$(build_data_archive_name 2026-01-01-000000)"
+    data_new="$(build_data_archive_name 2026-01-02-000000)"
+    borg create --timestamp 2026-01-01T00:00:00 "$REPO::$data_old" "$test_dir/source/file"
+    borg create --timestamp 2026-01-02T00:00:00 "$REPO::$data_new" "$test_dir/source/file"
+    printf '│ Archive name: %s\n' "$data_new" > "$LOG_FILE"
+    expect_refresh 1 cleanup_failed "- $data_old"
+    borg delete "$REPO::$data_old"
+    expect_refresh 0 upload_done 'no old archives left'
+    echo 'PASS re-reading the repository updates only resolved cleanup errors'
 fi
